@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/Remade-With-Rust/rusty_esp_audio/compare/rusty_esp_audio-core-v0.1.2...rusty_esp_audio-core-v0.1.3) - 2026-11-29
+
+### Other
+
+- bump rusty_flac to 0.5.2 ([#7](https://github.com/Remade-With-Rust/rusty_esp_audio/pull/7))
+
 ## [0.1.2](https://github.com/Remade-With-Rust/rusty_esp_audio/compare/rusty_esp_audio-core-v0.1.1...rusty_esp_audio-core-v0.1.2) - 2026-10-18
 
 ### Other
