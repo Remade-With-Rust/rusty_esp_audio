@@ -183,7 +183,10 @@ impl WavHeader {
         let mut pos = 12;
         let mut fmt: Option<(u16, u16, u32, u16, u16, u16)> = None; // tag, ch, rate, align, bits, spb
         let mut total_frames = 0u32;
-        while pos + 8 <= bytes.len() {
+        // `pos` saturates past a chunk whose size runs off the address space,
+        // so what is left is measured down from the length: on a 32-bit chip
+        // `pos + 8` wraps to a small number and the slice below panics.
+        while bytes.len().saturating_sub(pos) >= 8 {
             let id = &bytes[pos..pos + 4];
             let size = u32::from_le_bytes([
                 bytes[pos + 4],
@@ -194,7 +197,7 @@ impl WavHeader {
             let body = pos + 8;
             match id {
                 b"fmt " => {
-                    if size < 16 || body + size as usize > bytes.len() {
+                    if size < 16 || size as usize > bytes.len() - body {
                         return Err(Error::InvalidFormat);
                     }
                     let r = |o: usize| u16::from_le_bytes([bytes[body + o], bytes[body + o + 1]]);
@@ -352,6 +355,29 @@ mod tests {
         let (back, off) = WavHeader::parse(&buf[..n]).unwrap();
         assert_eq!(back, ima);
         assert_eq!(off, 60);
+    }
+
+    /// Chunk sizes at the top of the 32-bit range. On a 64-bit host this
+    /// passes either way; `--target i686-*` or a chip is where the position
+    /// arithmetic used to wrap and panic.
+    #[test]
+    fn parse_refuses_chunks_that_run_off_the_address_space() {
+        for id in [b"LIST", b"fmt ", b"fact"] {
+            for size in [
+                u32::MAX,
+                u32::MAX - 1,
+                u32::MAX - 19,
+                u32::MAX - 20,
+                u32::MAX - 27,
+                1 << 31,
+            ] {
+                let mut b = b"RIFF\xFF\xFF\xFF\xFFWAVE".to_vec();
+                b.extend_from_slice(id);
+                b.extend_from_slice(&size.to_le_bytes());
+                b.extend_from_slice(&[0; 32]);
+                assert_eq!(WavHeader::parse(&b).err(), Some(Error::InvalidFormat));
+            }
+        }
     }
 
     #[test]
