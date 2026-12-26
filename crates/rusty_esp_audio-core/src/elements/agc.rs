@@ -55,6 +55,10 @@ impl Default for AgcConfig {
 pub struct Agc {
     cfg: AgcConfig,
     gain_db: f32,
+    /// The linear factor for `factor_db`, kept because the gain holds still
+    /// for every frozen block and at either end of its range.
+    factor: f32,
+    factor_db: f32,
     /// Blocks processed.
     pub blocks: u64,
     /// Blocks whose level was below the noise floor (gain frozen).
@@ -70,6 +74,8 @@ impl Agc {
         Agc {
             cfg,
             gain_db: 0.0,
+            factor: 1.0,
+            factor_db: 0.0,
             blocks: 0,
             frozen_blocks: 0,
             last_level_dbfs: -120.0,
@@ -86,6 +92,15 @@ impl Agc {
     #[must_use]
     pub fn config(&self) -> &AgcConfig {
         &self.cfg
+    }
+
+    /// `10^(gain_db / 20)`, recomputed only when the gain has moved.
+    fn factor(&mut self) -> f32 {
+        if self.factor_db.to_bits() != self.gain_db.to_bits() {
+            self.factor = libm::powf(10.0, self.gain_db / 20.0);
+            self.factor_db = self.gain_db;
+        }
+        self.factor
     }
 
     /// Update the gain for a block of `level_dbfs` lasting `block_secs`.
@@ -124,7 +139,7 @@ impl Element for Agc {
         let level = rms_dbfs_i16(input.data);
         let secs = input.duration_micros() as f32 / 1_000_000.0;
         self.update(level, secs);
-        let lin = libm::powf(10.0, self.gain_db / 20.0);
+        let lin = self.factor();
         // FAST ARM: native halfword loads; the byte path below is the oracle.
         let n = input.data.len();
         if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..n])) {
@@ -206,6 +221,29 @@ mod tests {
         // 30000 peak ≈ -3.7 dBFS RMS: 16 dB above target at 60 dB/s → <0.5 s.
         let (level, _) = settle(30_000, 1);
         assert!((level + 20.0).abs() < 0.6, "{level}");
+    }
+
+    /// The kept factor is always the one the current gain asks for, through
+    /// speech, frozen silence, the +30 dB cap and a reset.
+    #[test]
+    fn kept_factor_matches_the_gain() {
+        let f = PcmFormat::PCM16_16K_MONO;
+        let mut agc = Agc::default();
+        assert_eq!(agc.factor.to_bits(), libm::powf(10.0, 0.0f32).to_bits());
+        let mut out = [0u8; 640];
+        let mut buf = [0u8; 640];
+        for amp in [10i16, 120, 30_000, 10, 328, 5, 120] {
+            let mut src = SineSource::new(f, 440.0, amp).unwrap();
+            for i in 0..300 {
+                let blk = src.read(&mut buf).unwrap();
+                agc.process(blk, &mut out).unwrap();
+                let want = libm::powf(10.0, agc.gain_db / 20.0);
+                assert_eq!(agc.factor.to_bits(), want.to_bits());
+                if amp == 328 && i == 150 {
+                    agc.reset();
+                }
+            }
+        }
     }
 
     #[test]
