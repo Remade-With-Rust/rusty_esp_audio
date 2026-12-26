@@ -30,7 +30,6 @@
 //!
 //! Lines are prefixed `MIC` and `WAV` so a monitor can parse them.
 
-use std::fmt::Write as _;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -313,11 +312,15 @@ fn bench(
 /// pick them out of the log.
 fn dump_hex(bytes: &[u8]) {
     const PER_LINE: usize = 64;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut line = String::with_capacity(PER_LINE * 2);
     for chunk in bytes.chunks(PER_LINE) {
         line.clear();
+        // Two table reads a byte. `write!("{b:02x}")` runs the formatter for
+        // each of the 64 044 bytes of a dump.
         for b in chunk {
-            let _ = write!(line, "{b:02x}");
+            line.push(char::from(HEX[usize::from(b >> 4)]));
+            line.push(char::from(HEX[usize::from(b & 15)]));
         }
         println!("WAVDATA {line}");
     }
