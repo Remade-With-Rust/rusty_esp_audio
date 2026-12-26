@@ -315,15 +315,16 @@ fn bench(
 fn dump_hex(bytes: &[u8]) {
     const PER_LINE: usize = 64;
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut line = String::with_capacity(PER_LINE * 2);
+    let mut line = [0u8; PER_LINE * 2];
     for chunk in bytes.chunks(PER_LINE) {
-        line.clear();
         // Two table reads a byte. `write!("{b:02x}")` runs the formatter for
-        // each of the 64 044 bytes of a dump.
-        for b in chunk {
-            line.push(char::from(HEX[usize::from(b >> 4)]));
-            line.push(char::from(HEX[usize::from(b & 15)]));
+        // each of the 64 044 bytes of a dump, and `String::push` asks of every
+        // digit how long it is in UTF-8 and whether the line has to grow.
+        for (b, digits) in chunk.iter().zip(line.chunks_exact_mut(2)) {
+            digits[0] = HEX[usize::from(b >> 4)];
+            digits[1] = HEX[usize::from(b & 15)];
         }
-        println!("WAVDATA {line}");
+        let text = core::str::from_utf8(&line[..chunk.len() * 2]);
+        println!("WAVDATA {}", text.expect("hex digits are ASCII"));
     }
 }
