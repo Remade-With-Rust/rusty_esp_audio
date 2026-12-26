@@ -180,6 +180,25 @@ impl Coefficients {
     }
 }
 
+impl Coefficients {
+    /// Two samples of one channel; `s` is `[x1, x2, y1, y2]`.
+    ///
+    /// The second sample's history is the first one's written out: its `x1`
+    /// is `a`, its `x2` the old `x1`, and likewise for `y`. The arithmetic
+    /// per sample is the same. One sample a trip shifts four values along the
+    /// history every time; here each is read where it already is.
+    #[inline(always)]
+    fn pair(&self, s: &mut [f32; 4], a: i16, b: i16) -> (i16, i16) {
+        let [x1, x2, y1, y2] = *s;
+        let a = f32::from(a);
+        let ya = self.b0 * a + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2;
+        let b = f32::from(b);
+        let yb = self.b0 * b + self.b1 * a + self.b2 * x1 - self.a1 * ya - self.a2 * y1;
+        *s = [b, a, yb, ya];
+        (round_sat16(ya), round_sat16(yb))
+    }
+}
+
 /// `2 v` for a `v` that is zero or normal: one more in the exponent.
 #[inline(always)]
 fn twice(v: f32) -> f32 {
@@ -286,6 +305,14 @@ impl Biquad {
         self.y2[c] = y2;
     }
 
+    fn state(&self, c: usize) -> [f32; 4] {
+        [self.x1[c], self.x2[c], self.y1[c], self.y2[c]]
+    }
+
+    fn set_state(&mut self, c: usize, s: [f32; 4]) {
+        [self.x1[c], self.x2[c], self.y1[c], self.y2[c]] = s;
+    }
+
     fn retune(&mut self, rate: u32) -> Result<()> {
         if self.rate != rate {
             self.coef = Coefficients::design(self.kind, rate)?;
@@ -331,52 +358,34 @@ impl Element for Biquad {
                 return Ok(n);
             }
             if ch == 1 {
-                let (mut x1, mut x2) = (self.x1[0], self.x2[0]);
-                let (mut y1, mut y2) = (self.y1[0], self.y2[0]);
-                for (i, o) in src.iter().zip(dst.iter_mut()) {
-                    let x = f32::from(*i);
-                    let y = k.b0 * x + k.b1 * x1 + k.b2 * x2 - k.a1 * y1 - k.a2 * y2;
-                    x2 = x1;
-                    x1 = x;
-                    y2 = y1;
-                    y1 = y;
-                    *o = round_sat16(y);
+                let mut s = self.state(0);
+                let whole = src.len() / 2 * 2;
+                let (src, src_rest) = src.split_at(whole);
+                let (dst, dst_rest) = dst.split_at_mut(whole);
+                for (i, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
+                    (o[0], o[1]) = k.pair(&mut s, i[0], i[1]);
                 }
-                self.x1[0] = x1;
-                self.x2[0] = x2;
-                self.y1[0] = y1;
-                self.y2[0] = y2;
+                self.set_state(0, s);
+                if let ([x], [o]) = (src_rest, dst_rest) {
+                    *o = round_sat16(self.tick(0, f32::from(*x)));
+                }
                 return Ok(n);
             }
             if ch == 2 {
-                let (mut lx1, mut lx2) = (self.x1[0], self.x2[0]);
-                let (mut ly1, mut ly2) = (self.y1[0], self.y2[0]);
-                let (mut rx1, mut rx2) = (self.x1[1], self.x2[1]);
-                let (mut ry1, mut ry2) = (self.y1[1], self.y2[1]);
-                for (i, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
-                    let x = f32::from(i[0]);
-                    let y = k.b0 * x + k.b1 * lx1 + k.b2 * lx2 - k.a1 * ly1 - k.a2 * ly2;
-                    lx2 = lx1;
-                    lx1 = x;
-                    ly2 = ly1;
-                    ly1 = y;
-                    o[0] = round_sat16(y);
-                    let x = f32::from(i[1]);
-                    let y = k.b0 * x + k.b1 * rx1 + k.b2 * rx2 - k.a1 * ry1 - k.a2 * ry2;
-                    rx2 = rx1;
-                    rx1 = x;
-                    ry2 = ry1;
-                    ry1 = y;
-                    o[1] = round_sat16(y);
+                let (mut left, mut right) = (self.state(0), self.state(1));
+                let whole = src.len() / 4 * 4;
+                let (src, src_rest) = src.split_at(whole);
+                let (dst, dst_rest) = dst.split_at_mut(whole);
+                for (i, o) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    (o[0], o[2]) = k.pair(&mut left, i[0], i[2]);
+                    (o[1], o[3]) = k.pair(&mut right, i[1], i[3]);
                 }
-                self.x1[0] = lx1;
-                self.x2[0] = lx2;
-                self.y1[0] = ly1;
-                self.y2[0] = ly2;
-                self.x1[1] = rx1;
-                self.x2[1] = rx2;
-                self.y1[1] = ry1;
-                self.y2[1] = ry2;
+                self.set_state(0, left);
+                self.set_state(1, right);
+                if let ([a, b], [oa, ob]) = (src_rest, dst_rest) {
+                    *oa = round_sat16(self.tick(0, f32::from(*a)));
+                    *ob = round_sat16(self.tick(1, f32::from(*b)));
+                }
                 return Ok(n);
             }
         }
