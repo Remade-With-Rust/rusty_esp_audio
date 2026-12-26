@@ -277,95 +277,18 @@ pub(crate) fn sat16(v: i32) -> i16 {
     v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
 
-/// Whether an `f32` operation is a library call on this target: a RISC-V core
-/// with no F extension (ESP32-C3, C6, H2). Forms that trade float operations
-/// for integer ones are taken only then; with an FPU they cost more than they
-/// save.
-///
-/// `target_feature = "f"` cannot say it: stable `rustc` never sets that name,
-/// so it reads false on a P4 as well. `zicsr` is visible, F implies it, and
-/// the targets for the chips without F do not have it.
-pub(crate) const SOFT_FLOAT: bool =
-    cfg!(all(target_arch = "riscv32", not(target_feature = "zicsr")));
-
 /// Round an `f32` to the nearest `i16`, ties away from zero, saturating.
 #[inline]
 pub(crate) fn round_sat16(v: f32) -> i16 {
-    // A core with no FPU pays a library call for the bias, for each of the
-    // three range tests and for the conversion. The same answer is in the
-    // bits of `v`.
-    if SOFT_FLOAT {
-        return round_sat16_bits(v);
-    }
     // One definition, in the crate every element already speaks. See
     // `rusty_esp_core::pcm::round_sat_i16` for why it truncates once and why
     // its final conversion is unchecked.
     rusty_esp_core::pcm::round_sat_i16(v)
 }
 
-/// [`round_sat16`] in integers, for a core where an `f32` operation is a call.
-///
-/// With `e` the biased exponent and a 24-bit mantissa, `|v|` is
-/// `mant >> (150 - e)`. Shifting one place short keeps the half bit, and
-/// adding one before the last shift rounds halves away from zero.
-#[inline]
-fn round_sat16_bits(v: f32) -> i16 {
-    let bits = v.to_bits();
-    let sign = (bits as i32) >> 31;
-    let e = (bits >> 23) & 0xFF;
-    if e < 126 {
-        // |v| < 0.5, zeros and subnormals.
-        return 0;
-    }
-    if e >= 142 {
-        // |v| >= 32768, the infinities, and NaN, which rounds to 0.
-        return if bits & 0x7FFF_FFFF > 0x7F80_0000 {
-            0
-        } else {
-            (32_767 ^ sign) as i16
-        };
-    }
-    let mant = (bits & 0x7F_FFFF) | 0x80_0000;
-    let r = (((mant >> (149 - e)) + 1) >> 1) as i32;
-    // `r` reaches 32768, which only the negative side has.
-    ((r.min(32_767 - sign) ^ sign) - sign) as i16
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every bit pattern: `cargo test --release -- --ignored` for the sweep,
-    /// a stride through all of them in the ordinary run.
-    fn bits_form_agrees(step: u32) {
-        let mut b = 0u32;
-        loop {
-            let v = f32::from_bits(b);
-            assert_eq!(round_sat16_bits(v), round_sat16(v), "bits {b:#010x}");
-            match b.checked_add(step) {
-                Some(n) => b = n,
-                None => break,
-            }
-        }
-    }
-
-    #[test]
-    fn integer_rounding_is_the_float_one() {
-        bits_form_agrees(1_021);
-        for i in -66_000i32..=66_000 {
-            let h = i as f32 * 0.5;
-            for b in [h.to_bits().wrapping_sub(1), h.to_bits(), h.to_bits() + 1] {
-                let v = f32::from_bits(b);
-                assert_eq!(round_sat16_bits(v), round_sat16(v), "{v:e}");
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "sweeps all 2^32 f32 bit patterns; run with --release --ignored"]
-    fn integer_rounding_is_the_float_one_exhaustively() {
-        bits_form_agrees(1);
-    }
 
     #[test]
     fn rounding_and_saturation() {

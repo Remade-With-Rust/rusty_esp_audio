@@ -5,7 +5,7 @@ use rusty_esp_core::pcm::{PcmBlock, PcmFormat, as_i16, as_i16_mut};
 
 use super::{require_i16, require_room};
 use crate::pipeline::Element;
-use crate::{SOFT_FLOAT, get_i16, put_i16, rms_dbfs_i16, round_sat16};
+use crate::{get_i16, put_i16, rms_dbfs_i16, round_sat16};
 
 /// How the AGC behaves.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -48,78 +48,6 @@ impl Default for AgcConfig {
 #[inline(always)]
 fn scaled(lin: f32, x: i16) -> i16 {
     round_sat16(f32::from(x) * lin)
-}
-
-/// [`scaled`] for a core with no FPU, with the factor taken apart once.
-///
-/// The float form converts, multiplies, adds the rounding bias, tests the
-/// result three times and converts back, for every sample, when the only
-/// thing that varies is a 16-bit integer. `lin` is `mant * 2^-s` with a 24-bit
-/// `mant`, so the exact product is one widening integer multiply, and with
-/// the operands shifted so the binary point falls between the two halves of
-/// it, rounding half away from zero is a carry out of the low half.
-///
-/// The float form rounds TWICE: the product to 24 significant bits (ties to
-/// even), then to an integer. The two agree with one rounding unless the
-/// first lands a fraction just under one half exactly on it. Any product
-/// that keeps 16 integer bits or fewer moves by at most `2^-9` in that first
-/// step, so a fraction within `2^-9` under the half goes to the float form,
-/// which stays the definition. That is about one sample in 512.
-#[derive(Debug, Clone, Copy)]
-struct Factor {
-    lin: f32,
-    mant: u32,
-    shl: u32,
-}
-
-impl Factor {
-    /// `None` when `lin` is outside `[2^-9, 2^16)`, negative or not a number;
-    /// the caller keeps the float loop for those.
-    fn new(lin: f32) -> Option<Self> {
-        let bits = lin.to_bits();
-        // Biased exponent 118 is 2^-9, and 142 is 2^15.
-        let e = bits >> 23;
-        if !(118..=142).contains(&e) {
-            return None;
-        }
-        let mant = (bits & 0x7F_FFFF) | 0x80_0000;
-        // The product must move right by `150 - e` in all. A fixed 32 of it
-        // is taking the high word; the rest goes back in as left shifts.
-        Some(if e >= 126 {
-            Factor {
-                lin,
-                mant: mant << 8,
-                shl: e - 126,
-            }
-        } else {
-            Factor {
-                lin,
-                mant: mant << (e - 118),
-                shl: 0,
-            }
-        })
-    }
-
-    #[inline(always)]
-    fn apply(self, x: i16) -> i16 {
-        let v = i32::from(x);
-        let sign = v >> 31;
-        let a = ((v ^ sign) - sign) as u32;
-        let p = u64::from(a << self.shl) * u64::from(self.mant);
-        let (hi, lo) = ((p >> 32) as u32, p as u32);
-        let (frac, up) = lo.overflowing_add(1 << 31);
-        if frac >= 0xFF80_0000 {
-            return self.apply_float(x);
-        }
-        let r = (hi + u32::from(up)).min((32_767 - sign) as u32) as i32;
-        ((r ^ sign) - sign) as i16
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn apply_float(self, x: i16) -> i16 {
-        round_sat16(f32::from(x) * self.lin)
-    }
 }
 
 /// One gain per block, moved toward the target at the attack or release
@@ -222,12 +150,6 @@ impl Element for Agc {
         // FAST ARM: native halfword loads; the byte path below is the oracle.
         let n = input.data.len();
         if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..n])) {
-            if let (true, Some(g)) = (SOFT_FLOAT, Factor::new(lin)) {
-                for (i, o) in src.iter().zip(dst.iter_mut()) {
-                    *o = g.apply(*i);
-                }
-                return Ok(n);
-            }
             let mut ci = src.chunks_exact(8);
             let mut co = dst.chunks_exact_mut(8);
             for (i, o) in ci.by_ref().zip(co.by_ref()) {
@@ -313,46 +235,6 @@ mod tests {
         // 30000 peak ≈ -3.7 dBFS RMS: 16 dB above target at 60 dB/s → <0.5 s.
         let (level, _) = settle(30_000, 1);
         assert!((level + 20.0).abs() < 0.6, "{level}");
-    }
-
-    /// Every sample value, over factors that cover the range, its edges and
-    /// the products that sit next to a half.
-    #[test]
-    fn integer_factor_is_the_float_one() {
-        let mut lins: Vec<f32> = vec![0.5, 1.0, 2.0, 0.25, 3.0, 1.5, 31.622_776, 0.063_095_73];
-        for e in 118..=142u32 {
-            lins.push(f32::from_bits(e << 23));
-            lins.push(f32::from_bits((e << 23) | 0x7F_FFFF));
-            lins.push(f32::from_bits((e << 23) | 1));
-        }
-        let mut r = 1u32;
-        for _ in 0..120 {
-            r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            lins.push(f32::from_bits(((118 + (r >> 8) % 25) << 23) | (r >> 9)));
-        }
-        // Odd halves: n + 0.5 over an odd x, rounded to f32 from both sides.
-        for (n, x) in [(1u32, 3u32), (100, 7), (9_999, 32_767), (32_766, 32_765)] {
-            let b = ((f64::from(n) + 0.5) / f64::from(x)) as f32;
-            for d in 0..5u32 {
-                lins.push(f32::from_bits(b.to_bits() + d - 2));
-            }
-        }
-        for lin in lins {
-            let g = Factor::new(lin).unwrap();
-            for x in i16::MIN..=i16::MAX {
-                let want = round_sat16(f32::from(x) * lin);
-                assert_eq!(g.apply(x), want, "x={x} lin={lin:e}");
-            }
-        }
-        let out = [
-            0.0f32,
-            -1.0,
-            f32::NAN,
-            f32::INFINITY,
-            1.0 / 1024.0,
-            65_536.0,
-        ];
-        assert!(out.iter().all(|l| Factor::new(*l).is_none()));
     }
 
     /// The kept factor is always the one the current gain asks for, through
