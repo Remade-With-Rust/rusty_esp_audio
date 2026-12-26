@@ -50,6 +50,19 @@ fn scaled(lin: f32, x: i16) -> i16 {
     round_sat16(f32::from(x) * lin)
 }
 
+/// `block.duration_micros()` in seconds, as an `f32`.
+///
+/// The product fits 32 bits up to 4 294 frames, and then the division is an
+/// instruction and so is the conversion; in 64 bits each is a library call.
+fn seconds(block: &PcmBlock<'_>) -> f32 {
+    let us = match u32::try_from(block.frames()) {
+        // A rate of zero, which `PcmFormat::new` refuses, panics either way.
+        Ok(n) if n <= u32::MAX / 1_000_000 => (n * 1_000_000 / block.format.sample_rate_hz) as f32,
+        _ => block.duration_micros() as f32,
+    };
+    us / 1_000_000.0
+}
+
 /// One gain per block, moved toward the target at the attack or release
 /// rate, applied in `f32` with rounding and saturation.
 ///
@@ -145,7 +158,7 @@ impl Element for Agc {
         require_room(out, input.data.len())?;
         self.blocks += 1;
         let level = rms_dbfs_i16(input.data);
-        self.update(level, || input.duration_micros() as f32 / 1_000_000.0);
+        self.update(level, || seconds(&input));
         let lin = self.factor();
         // FAST ARM: native halfword loads; the byte path below is the oracle.
         let n = input.data.len();
@@ -201,6 +214,7 @@ impl Element for Agc {
 mod tests {
     use super::*;
     use crate::source::{AudioSource, SineSource};
+    use rusty_esp_core::time::Micros;
 
     /// Run `secs` seconds of a tone at `amplitude` through a voice AGC and
     /// return the output level of the last block.
@@ -255,6 +269,31 @@ mod tests {
                 assert_eq!(agc.factor.to_bits(), want.to_bits());
                 if amp == 328 && i == 150 {
                     agc.reset();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seconds_are_the_blocks_duration() {
+        let data = vec![0u8; 5_000 * 4];
+        for rate in [
+            1u32,
+            7,
+            8_000,
+            11_025,
+            16_000,
+            44_100,
+            48_000,
+            192_000,
+            u32::MAX,
+        ] {
+            for ch in [1u8, 2] {
+                let f = PcmFormat::new(rate, ch, PcmFormat::PCM16_16K_MONO.sample).unwrap();
+                for n in (1..=5_000).filter(|n| n % 7 == 1 || (4_290..4_300).contains(n)) {
+                    let b = PcmBlock::new(f, Micros::ZERO, &data[..n * f.frame_bytes()]).unwrap();
+                    let want = b.duration_micros() as f32 / 1_000_000.0;
+                    assert_eq!(seconds(&b).to_bits(), want.to_bits(), "{n} at {rate}");
                 }
             }
         }
