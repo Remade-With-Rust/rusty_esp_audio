@@ -103,13 +103,15 @@ impl Agc {
         self.factor
     }
 
-    /// Update the gain for a block of `level_dbfs` lasting `block_secs`.
-    fn update(&mut self, level_dbfs: f32, block_secs: f32) {
+    /// Update the gain for a block of `level_dbfs`. How long the block lasts
+    /// is asked only when the gain may move: a frozen block never needs it.
+    fn update(&mut self, level_dbfs: f32, block_secs: impl FnOnce() -> f32) {
         self.last_level_dbfs = level_dbfs;
         if level_dbfs < self.cfg.noise_floor_dbfs {
             self.frozen_blocks += 1;
             return;
         }
+        let block_secs = block_secs();
         let want = self.cfg.target_dbfs - (level_dbfs + self.gain_db);
         let step = if want < 0.0 {
             -(self.cfg.attack_db_per_s * block_secs).min(-want)
@@ -137,8 +139,7 @@ impl Element for Agc {
         require_room(out, input.data.len())?;
         self.blocks += 1;
         let level = rms_dbfs_i16(input.data);
-        let secs = input.duration_micros() as f32 / 1_000_000.0;
-        self.update(level, secs);
+        self.update(level, || input.duration_micros() as f32 / 1_000_000.0);
         let lin = self.factor();
         // FAST ARM: native halfword loads; the byte path below is the oracle.
         let n = input.data.len();
