@@ -82,6 +82,28 @@ impl DcBlock {
     }
 }
 
+/// One sample of the recurrence; `s` is `(x[n-1], y[n-1])`.
+#[inline(always)]
+fn one(r: f32, s: &mut (f32, f32), x: i16) -> i16 {
+    let x = f32::from(x);
+    let y = x - s.0 + r * s.1;
+    *s = (x, y);
+    round_sat16(y)
+}
+
+/// Two samples of one channel. The first one's `x` and `y` ARE the second
+/// one's state, so they are read where they are; one sample a trip copies
+/// both into the state's registers for the next trip to find.
+#[inline(always)]
+fn pair(r: f32, s: &mut (f32, f32), a: i16, b: i16) -> (i16, i16) {
+    let a = f32::from(a);
+    let ya = a - s.0 + r * s.1;
+    let b = f32::from(b);
+    let yb = b - a + r * ya;
+    *s = (b, yb);
+    (round_sat16(ya), round_sat16(yb))
+}
+
 impl Default for DcBlock {
     fn default() -> Self {
         Self::new()
@@ -114,37 +136,35 @@ impl Element for DcBlock {
                 return Ok(n);
             }
             if ch == 1 {
-                let (mut x1, mut y1) = (self.x1[0], self.y1[0]);
-                for (i, o) in src.iter().zip(dst.iter_mut()) {
-                    let x = f32::from(*i);
-                    let y = x - x1 + r * y1;
-                    x1 = x;
-                    y1 = y;
-                    *o = round_sat16(y);
+                let mut s = (self.x1[0], self.y1[0]);
+                let whole = src.len() / 2 * 2;
+                let (src, src_rest) = src.split_at(whole);
+                let (dst, dst_rest) = dst.split_at_mut(whole);
+                for (i, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
+                    (o[0], o[1]) = pair(r, &mut s, i[0], i[1]);
                 }
-                self.x1[0] = x1;
-                self.y1[0] = y1;
+                if let ([x], [o]) = (src_rest, dst_rest) {
+                    *o = one(r, &mut s, *x);
+                }
+                (self.x1[0], self.y1[0]) = s;
                 return Ok(n);
             }
             if ch == 2 {
-                let (mut xl, mut yl) = (self.x1[0], self.y1[0]);
-                let (mut xr, mut yr) = (self.x1[1], self.y1[1]);
-                for (i, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
-                    let l = f32::from(i[0]);
-                    let ly = l - xl + r * yl;
-                    xl = l;
-                    yl = ly;
-                    o[0] = round_sat16(ly);
-                    let rv = f32::from(i[1]);
-                    let ry = rv - xr + r * yr;
-                    xr = rv;
-                    yr = ry;
-                    o[1] = round_sat16(ry);
+                let mut left = (self.x1[0], self.y1[0]);
+                let mut right = (self.x1[1], self.y1[1]);
+                let whole = src.len() / 4 * 4;
+                let (src, src_rest) = src.split_at(whole);
+                let (dst, dst_rest) = dst.split_at_mut(whole);
+                for (i, o) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    (o[0], o[2]) = pair(r, &mut left, i[0], i[2]);
+                    (o[1], o[3]) = pair(r, &mut right, i[1], i[3]);
                 }
-                self.x1[0] = xl;
-                self.y1[0] = yl;
-                self.x1[1] = xr;
-                self.y1[1] = yr;
+                if let ([a, b], [oa, ob]) = (src_rest, dst_rest) {
+                    *oa = one(r, &mut left, *a);
+                    *ob = one(r, &mut right, *b);
+                }
+                (self.x1[0], self.y1[0]) = left;
+                (self.x1[1], self.y1[1]) = right;
                 return Ok(n);
             }
         }
