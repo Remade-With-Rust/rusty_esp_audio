@@ -116,29 +116,39 @@ fn walk(
     }
 }
 
-/// The mono resample loop over ALIGNED samples -- the voice path.
+/// The resample loop over ALIGNED samples, for the channel count `CH`.
 ///
 /// One halfword load per endpoint and one halfword store per output frame,
 /// where the byte form needs two loads plus a shift and an or, and two
 /// stores. The arithmetic is untouched, so the byte loop in `process` stays
 /// the oracle.
-fn resample_mono(
+fn resample<const CH: usize>(
     src: &[i16],
     dst: &mut [i16],
-    last0: i16,
+    last: &[i16; MAX_CHANNELS],
     ratio: Ratio,
     at: (u32, u32),
 ) -> (usize, (u32, u32)) {
     // The endpoints are a function of `idx` alone, and `idx` holds still for
     // several output frames when upsampling -- three at 16k -> 48k.
-    let (mut held, mut x0, mut dx) = (usize::MAX, 0i32, 0i32);
-    walk(ratio, at, src.len(), |k, idx, rem| {
+    let (mut held, mut x0, mut dx) = (usize::MAX, [0i32; CH], [0i32; CH]);
+    walk(ratio, at, src.len() / CH, |k, idx, rem| {
         if idx != held {
-            x0 = i32::from(if idx == 0 { last0 } else { src[idx - 1] });
-            dx = i32::from(src[idx]) - x0;
+            for c in 0..CH {
+                x0[c] = i32::from(if idx == 0 {
+                    last[c]
+                } else {
+                    src[(idx - 1) * CH + c]
+                });
+                dx[c] = i32::from(src[idx * CH + c]) - x0[c];
+            }
             held = idx;
         }
-        dst[k] = lerp(x0, dx, frac_q32(rem, ratio.out_r));
+        let frac = frac_q32(rem, ratio.out_r);
+        let o = &mut dst[k * CH..k * CH + CH];
+        for c in 0..CH {
+            o[c] = lerp(x0[c], dx[c], frac);
+        }
     })
 }
 
@@ -226,15 +236,17 @@ impl Element for LinearResampler {
         // Interpolation needs frame(idx) to exist, i.e. shifted idx < in_frames.
         let at = (self.skip, self.rem);
 
-        // FAST ARM: mono over aligned samples. The byte loop below is the
-        // oracle and takes stereo, misaligned buffers and big-endian targets.
-        if ch == 1 {
-            if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..cap])) {
-                let (written, next) = resample_mono(src, dst, self.last[0], self.ratio, at);
-                self.last[0] = src[in_frames - 1];
-                (self.skip, self.rem) = next;
-                return Ok(written * fb);
-            }
+        // FAST ARM: aligned samples. The byte loop below is the oracle and
+        // takes misaligned buffers and big-endian targets.
+        if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..cap])) {
+            let (written, next) = if ch == 1 {
+                resample::<1>(src, dst, &self.last, self.ratio, at)
+            } else {
+                resample::<2>(src, dst, &self.last, self.ratio, at)
+            };
+            self.last[..ch].copy_from_slice(&src[src.len() - ch..]);
+            (self.skip, self.rem) = next;
+            return Ok(written * fb);
         }
 
         let (ratio, last) = (self.ratio, self.last);
