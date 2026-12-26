@@ -62,10 +62,15 @@ pub mod prelude {
 /// Crate version, for capability manifests and logs.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Level of an interleaved i16 block in dBFS — `rusty_esp_dsp`'s reduction
-/// (moved there in D0, 2026-09-02), at the path this crate always had.
+#[cfg(not(all(feature = "pie-s3", target_arch = "xtensa")))]
+mod level;
+
 #[cfg(not(feature = "pie-s3"))]
-pub use rusty_esp_dsp::sample::{peak_abs_i16, rms_dbfs_i16};
+pub use level::rms_dbfs_i16;
+/// Largest magnitude in an i16 block — `rusty_esp_dsp`'s reduction (moved
+/// there in D0, 2026-09-02), at the path this crate always had.
+#[cfg(not(feature = "pie-s3"))]
+pub use rusty_esp_dsp::sample::peak_abs_i16;
 
 #[cfg(feature = "pie-s3")]
 pub use pie::{peak_abs_i16, rms_dbfs_i16};
@@ -92,7 +97,7 @@ pub(crate) mod pie {
         }
         #[cfg(not(target_arch = "xtensa"))]
         {
-            rusty_esp_dsp::sample::rms_dbfs_i16(samples)
+            crate::level::rms_dbfs_i16(samples)
         }
     }
 
