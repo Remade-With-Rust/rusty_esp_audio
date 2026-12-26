@@ -182,9 +182,6 @@ fn stream(
             continue;
         };
         let level = rms_dbfs_i16(out.data);
-        // RMS hides clipping, and a front end with make-up gain is exactly
-        // where clipping appears. `peak_abs_i16` is 32 768 at full scale.
-        let peak = as_i16(out.data).map_or(0, peak_abs_i16);
         vad.judge(level);
         if tx.write(out).is_err() {
             dropped += 1;
@@ -192,6 +189,11 @@ fn stream(
         blocks += 1;
         if blocks % 50 == 0 {
             let secs = started.elapsed().as_secs_f32().max(0.001);
+            // RMS hides clipping, and a front end with make-up gain is exactly
+            // where clipping appears. `peak_abs_i16` is 32 768 at full scale.
+            // It is this block's peak, so the 49 blocks that print nothing do
+            // not look for theirs.
+            let peak = as_i16(out.data).map_or(0, peak_abs_i16);
             println!(
                 "MIC blocks={blocks} rate={:.2}/s dropped={dropped} level={level:.1}dBFS peak={peak} speech={}/{} short_reads={}",
                 blocks as f32 / secs,
