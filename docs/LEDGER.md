@@ -343,3 +343,90 @@ and determinism; this adds that the encoder runs, fits and is correct on the
 chip. Speed at level 0: ~91 ms per 512-sample block (177.8 µs/sample), which
 is below real time and a place a later pass can look; correctness, memory and
 decoder-compatibility are what this row establishes.
+
+## Fewer instructions for the same samples: six veins, three bugs (2026-12-26)
+
+Output is byte-identical throughout. What changed is how many instructions
+the same samples take. Counts are exact: the bench runs on an RV32 emulator
+that counts retired instructions, and on x86-64 under callgrind. **No
+Xtensa core was counted and nothing ran on a board.** RV32IMAFC, which has an
+FPU, stands in for the ESP32-S3; RV32IMAC is the C6. The profile is
+`opt-level = "s"`, as in the audio firmware, unless said otherwise. A
+checksum of every output is printed beside each count and none moved.
+
+Instruments: *voice* is what `xiao-s3-sense-idf-pdm-udp` runs per block (DC
+blocker, 80 Hz high-pass, AGC, level, peak, voice detector; 16 kHz mono,
+20 ms). *ADPCM both ways* and *resampler mix* are library calls: no firmware in
+this repository uses either.
+
+| vein | change | instrument | before | after | change |
+|---|---|---|---:|---:|---:|
+| 1 setup repeated per block | biquad: no filter design per block (`e8f0aba`) | voice | 6,354,932 | 5,255,534 | -17.30 % |
+|  | AGC: keep the linear factor (`b90a339`) | voice | 5,255,534 | 5,246,369 | -0.17 % |
+|  | AGC: block length only when needed (`780d4bd`) | voice | 5,246,369 | 5,235,109 | -0.21 % |
+| 2 soft float to integers | AGC: integer scaling (`7e24d06`) | voice, no FPU | 79,907,762 | 66,992,664 | -16.16 % |
+|  | DC blocker: integer difference (`6fd15e5`) | voice, no FPU | 66,992,664 | 62,631,611 | -6.51 % |
+|  | rounding on the bits (`3241833`) | voice, no FPU | 62,631,611 | 47,963,774 | -23.42 % |
+|  | mirrored biquad: one product, three uses (`c95b011`) | voice, no FPU | 47,963,774 | 45,214,077 | -5.73 % |
+| 3 ADPCM walk and state | fixed-channel block walk (`cffd8c8`) | ADPCM both ways | 5,001,896 | 4,473,265 | -10.57 % |
+|  | one state table (`b9e3cac`) | ADPCM both ways | 4,473,265 | 3,310,358 | -26.00 % |
+| 4 resampler position | 32-bit position (`ba0b406`) | resampler mix | 4,462,786 | 3,144,583 | -29.54 % |
+|  | sample arm for stereo (`8705133`) | resampler mix | 3,144,583 | 2,662,825 | -15.32 % |
+|  | copy on an input frame (`e55cbb0`) | resampler mix | 2,662,825 | 2,202,364 | -17.29 % |
+| 5 state moves and rolled loops, FPU | DC blocker: two samples a trip (`d1a2bc4`) | voice | 5,160,969 | 5,139,369 | -0.42 % |
+|  | biquad: two samples a trip (`e0582bf`) | voice | 5,139,369 | 5,013,447 | -2.45 % |
+|  | AGC: eight samples written out (`f00ebd6`) | voice | 5,087,907 | 4,895,747 | -3.78 % |
+| 6 bench dump | nibble table (`36c6821`) | hex dump | 2,711,924 | 266,866 | -90.16 % |
+
+Rows do not chain exactly in vein 5: the first two were counted with the
+integer AGC still in place on FPU cores, before it was refused there.
+
+Whole instruments, `origin/main` against the branch:
+
+| opt | core | voice | stereo EQ | short quiet | ADPCM | resampler | mono up | 48→44.1 stereo |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| s | RV32IMAFC | -23.0 % | -25.3 % | -59.1 % | -33.8 % | -51.8 % | -44.8 % | -32.8 % |
+| s | RV32IMAC | -44.3 % | -33.0 % | -36.4 % | -33.8 % | -51.8 % | -44.8 % | -32.8 % |
+| s | x86-64 | -1.3 % | -6.0 % | -2.7 % | -41.8 % | -32.0 % | +8.9 % | -19.7 % |
+| z | RV32IMAFC | -17.1 % | -18.6 % | -51.7 % | -60.5 % | -56.9 % | -15.6 % | -54.9 % |
+| z | RV32IMAC | -40.1 % | -30.7 % | -33.5 % | -60.5 % | -56.9 % | -15.6 % | -54.9 % |
+| z | x86-64 | -0.5 % | -7.9 % | -0.8 % | -57.7 % | -43.4 % | +42.4 % | -46.1 % |
+| 3 | RV32IMAFC | -25.5 % | -24.3 % | -62.3 % | -39.1 % | -64.3 % | -36.5 % | -60.8 % |
+| 3 | RV32IMAC | -43.0 % | -30.9 % | -35.4 % | -39.1 % | -64.3 % | -36.5 % | -60.8 % |
+| 3 | x86-64 | -5.1 % | -3.7 % | -8.1 % | -47.4 % | -51.7 % | -13.2 % | -48.8 % |
+
+The rows for z and 3 were counted one commit earlier, before a lint fix in the
+resampler (`3950549`). What got worse is in the table: a mono up-sample on x86-64
+at s and z, and the voice chain hardly gains there because two samples a trip
+cost more on x86-64 in a size build. No product builds that way. Parsing a WAV
+header costs 1 to 2 % more for the wrap fix below.
+
+What to know before touching it again:
+
+- The rms and peak loops run on the S3's vector unit there and in scalar code
+  in these counts. The share saved of the whole front end is therefore not
+  known for that chip.
+- Vein 2 is compiled only where `f32` is a library call. No audio firmware
+  ships on such a chip today. On stable Rust `target_feature = "f"` is not
+  visible, so the gate reads `zicsr`, which F implies.
+- A size build does not unroll `for k in 0..8`. The firmware builds that way,
+  and the hand-unrolled kernels in `channels.rs` and `gain.rs` still have
+  that form; on the S3 their vector twins run instead.
+
+Tried and refused:
+
+- The integer AGC on an FPU core: 1,251,052 -> 1,363,492 (+8.99 %) at opt-level 3
+  and 1,445,342 -> 1,371,542 (-5.11 %) at s. The loop written out is better at both
+  (at z it is not: 1,498,418 against 1,789,022).
+- The one-product biquad on an FPU core: 1,575,861 -> 2,456,487 at s. The extra
+  state costs more than the multiply it saves.
+- The integer DC blocker on an FPU core: 1,103,531 -> 1,358,041 at s.
+
+Three bugs, each with a test that fails without its fix:
+
+- `WavHeader::parse` wrapped its position on a 32-bit chip and panicked on a
+  chunk size near 2^32 (`2c7d4c4`; the test fails on i686 only).
+- `WavWriter::finish` overflowed on a payload over 4 GiB, also from `Drop`
+  (`05b6bbd`).
+- `WavWriter::finish` left the frame count of a float file at its
+  unknown-length value (`fce783a`).
