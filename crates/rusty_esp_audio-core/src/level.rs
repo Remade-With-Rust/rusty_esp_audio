@@ -27,6 +27,20 @@ fn energy(samples: &[i16]) -> u64 {
     sum
 }
 
+/// `v as f32`, the same bits.
+///
+/// `u64` to `f32` is a library call on a 32-bit core, FPU or not. Below
+/// `2^48` both halves of `v` at bit 24 are exact as `f32`s, so the one addition
+/// is the one rounding, to even like the cast's. A 20 ms block at 16 kHz
+/// reaches `2^38.4`; it takes 262 144 samples at full scale to get past here.
+fn to_f32(v: u64) -> f32 {
+    if v >> 48 != 0 {
+        return v as f32;
+    }
+    let (high, low) = ((v >> 24) as u32, v as u32 & 0xFF_FFFF);
+    high as f32 * 16_777_216.0 + low as f32
+}
+
 /// Level of an interleaved i16 block in dBFS (RMS over all channels).
 /// Digital silence returns `-120.0`. The same bits as
 /// [`rusty_esp_dsp::sample::rms_dbfs_i16`].
@@ -40,7 +54,7 @@ pub fn rms_dbfs_i16(samples: &[u8]) -> f32 {
     if sum == 0 {
         return -120.0;
     }
-    dsp::dbfs_from_mean_square(sum as f32 / x.len() as f32)
+    dsp::dbfs_from_mean_square(to_f32(sum) / x.len() as f32)
 }
 
 #[cfg(test)]
@@ -52,6 +66,35 @@ mod tests {
         fn next(&mut self) -> u32 {
             self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             self.0 >> 8
+        }
+    }
+
+    /// Against the cast: around every power of two and every tie it can meet,
+    /// and at random at every width.
+    #[test]
+    fn wide_to_float_is_the_cast() {
+        let same = |v: u64| assert_eq!(to_f32(v).to_bits(), (v as f32).to_bits(), "{v:#x}");
+        (0..70_000).for_each(same);
+        let mut r = Lcg(2);
+        for width in 1..=64u32 {
+            let top = 1u64 << (width - 1);
+            for d in 0..300 {
+                same(top + d);
+                same(top.wrapping_sub(d));
+            }
+            for _ in 0..40_000 {
+                let v = (u64::from(r.next()) << 42) ^ (u64::from(r.next()) << 21);
+                let v = (v ^ u64::from(r.next())) >> (64 - width);
+                same(v);
+                if width > 25 {
+                    // 24 bits kept, then exactly a half, and one to each side.
+                    let half = 1u64 << (width - 25);
+                    let tie = ((v | top) & !(2 * half - 1)) | half;
+                    same(tie);
+                    same(tie - 1);
+                    same(tie + 1);
+                }
+            }
         }
     }
 
