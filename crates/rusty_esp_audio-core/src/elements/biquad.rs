@@ -12,7 +12,7 @@ use rusty_esp_core::pcm::{PcmBlock, PcmFormat, as_i16, as_i16_mut};
 
 use super::{MAX_CHANNELS, require_i16, require_room};
 use crate::pipeline::Element;
-use crate::{get_i16, put_i16, round_sat16};
+use crate::{SOFT_FLOAT, get_i16, put_i16, round_sat16};
 
 /// Which response to design.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -145,6 +145,48 @@ impl Coefficients {
     }
 }
 
+/// The middle feed-forward tap of a section whose outer two are equal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mid {
+    /// `b1 = 2 b0`: a low-pass.
+    Plus,
+    /// `b1 = -2 b0`: a high-pass.
+    Minus,
+    /// Anything else, multiplied out: a notch.
+    Free,
+}
+
+impl Coefficients {
+    /// Whether `b0 == b2`, and what `b1` is to them.
+    ///
+    /// Low-pass, high-pass and notch all have the shape, and then each sample
+    /// is multiplied by the same number twice, two frames apart. For the
+    /// first two `b1` is that number doubled, and doubling commutes with
+    /// rounding as long as nothing is subnormal or overflows, which the
+    /// range below rules out for a 16-bit input.
+    fn mirrored(&self) -> Option<Mid> {
+        let b0 = self.b0;
+        if b0.to_bits() != self.b2.to_bits() {
+            return None;
+        }
+        let tame = (1e-30..1e30).contains(&b0.abs());
+        Some(if tame && self.b1 == 2.0 * b0 {
+            Mid::Plus
+        } else if tame && self.b1 == -2.0 * b0 {
+            Mid::Minus
+        } else {
+            Mid::Free
+        })
+    }
+}
+
+/// `2 v` for a `v` that is zero or normal: one more in the exponent.
+#[inline(always)]
+fn twice(v: f32) -> f32 {
+    let b = v.to_bits();
+    f32::from_bits(if b << 1 == 0 { b } else { b + (1 << 23) })
+}
+
 /// A biquad section over up to [`MAX_CHANNELS`] channels of i16.
 ///
 /// Direct form I in `f32`: `y = b0·x + b1·x1 + b2·x2 − a1·y1 − a2·y2`; output
@@ -196,6 +238,54 @@ impl Biquad {
         y
     }
 
+    /// One channel of a section with `b0 == b2`: `b0·x` is formed once per
+    /// sample and used three times, as itself, doubled one frame later and
+    /// as `b2·x2` two frames later.
+    ///
+    /// Taken where a multiplication is a library call. An FPU multiplies in
+    /// one instruction and is better off without the extra state.
+    fn mirrored_channel(&mut self, c: usize, ch: usize, mid: Mid, src: &[i16], dst: &mut [i16]) {
+        let k = self.coef;
+        let (mut x1, x2) = (self.x1[c], self.x2[c]);
+        let (mut y1, mut y2) = (self.y1[c], self.y2[c]);
+        let (mut p1, mut p2) = (k.b0 * x1, k.b0 * x2);
+        let frames = src[c..]
+            .iter()
+            .step_by(ch)
+            .zip(dst[c..].iter_mut().step_by(ch));
+        macro_rules! each {
+            (|$x1:ident, $p1:ident| $mid:expr) => {
+                for (i, o) in frames {
+                    let x = f32::from(*i);
+                    let p = k.b0 * x;
+                    let ($x1, $p1) = (x1, p1);
+                    let y = p + $mid + p2 - k.a1 * y1 - k.a2 * y2;
+                    x1 = x;
+                    p2 = p1;
+                    p1 = p;
+                    y2 = y1;
+                    y1 = y;
+                    *o = round_sat16(y);
+                }
+            };
+        }
+        match mid {
+            Mid::Plus => each!(|_x, p| twice(p)),
+            Mid::Minus => each!(|_x, p| -twice(p)),
+            Mid::Free => each!(|x, _p| k.b1 * x),
+        }
+        // The state between blocks stays samples, not products: a new rate
+        // brings new coefficients for the same history.
+        self.x2[c] = match src.len() / ch {
+            0 => x2,
+            1 => self.x1[c],
+            n => f32::from(src[(n - 2) * ch + c]),
+        };
+        self.x1[c] = x1;
+        self.y1[c] = y1;
+        self.y2[c] = y2;
+    }
+
     fn retune(&mut self, rate: u32) -> Result<()> {
         if self.rate != rate {
             self.coef = Coefficients::design(self.kind, rate)?;
@@ -231,6 +321,15 @@ impl Element for Biquad {
         // the byte arms below stay the oracle.
         let n = input.data.len();
         if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..n])) {
+            if let Some(mid) = k.mirrored().filter(|_| SOFT_FLOAT) {
+                // Only the feed-forward half changes, and only in how the
+                // three products are come by; the additions are the same
+                // ones in the same order.
+                for c in 0..ch.min(MAX_CHANNELS) {
+                    self.mirrored_channel(c, ch, mid, src, dst);
+                }
+                return Ok(n);
+            }
             if ch == 1 {
                 let (mut x1, mut x2) = (self.x1[0], self.x2[0]);
                 let (mut y1, mut y2) = (self.y1[0], self.y2[0]);
@@ -468,6 +567,99 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The five-product recurrence as the oracle, over every kind, corners
+    /// from far below the band to its top, both arms, odd block sizes and a
+    /// change of rate halfway.
+    #[test]
+    fn mirrored_sections_match_the_plain_recurrence() {
+        let mut lcg = 99u32;
+        let mut noise = |i: usize| {
+            lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match (i / 500) % 5 {
+                0 => (lcg >> 16) as i16,
+                1 => 0,
+                2 if i % 3 == 0 => i16::MIN,
+                2 => i16::MAX,
+                3 => ((lcg >> 16) as i16) >> 12,
+                _ => -1,
+            }
+        };
+        let pcm: Vec<i16> = (0..5_000).map(&mut noise).collect();
+        for f0 in [1e-20f32, 1e-3, 1.0, 80.0, 1_000.0, 3_999.0] {
+            for q in [1e-6f32, core::f32::consts::FRAC_1_SQRT_2, 30.0] {
+                for kind in [
+                    BiquadKind::LowPass { f0, q },
+                    BiquadKind::HighPass { f0, q },
+                    BiquadKind::Notch { f0, q },
+                    BiquadKind::Peak {
+                        f0,
+                        q,
+                        gain_db: 6.0,
+                    },
+                ] {
+                    for ch in [1usize, 2] {
+                        let mut bq = Biquad::new(kind);
+                        let mut plain = Biquad::new(kind);
+                        let mut fast = Biquad::new(kind);
+                        for (b, part) in pcm.chunks(ch * 77).enumerate() {
+                            let rate = if b < 20 { 16_000 } else { 8_000 };
+                            let f =
+                                PcmFormat::new(rate, ch as u8, PcmFormat::PCM16_16K_MONO.sample)
+                                    .unwrap();
+                            let part = if b % 5 == 0 { &part[..ch] } else { part };
+                            let bytes: Vec<u8> =
+                                part.iter().flat_map(|s| s.to_le_bytes()).collect();
+                            let mut out = vec![0u8; bytes.len()];
+                            bq.process(
+                                PcmBlock::new(f, rusty_esp_core::time::Micros::ZERO, &bytes)
+                                    .unwrap(),
+                                &mut out,
+                            )
+                            .unwrap();
+                            plain.retune(rate).unwrap();
+                            // The walk itself, which `process` takes on no host.
+                            fast.retune(rate).unwrap();
+                            let mut quick = vec![0i16; part.len()];
+                            let mid = fast.coef.mirrored();
+                            for c in 0..ch {
+                                if let Some(mid) = mid {
+                                    fast.mirrored_channel(c, ch, mid, part, &mut quick);
+                                }
+                            }
+                            for (i, s) in part.iter().enumerate() {
+                                let y = plain.tick(i % ch, f32::from(*s));
+                                assert_eq!(get_i16(&out[i * 2..]), round_sat16(y), "{kind:?}");
+                                if mid.is_some() {
+                                    assert_eq!(quick[i], round_sat16(y), "{kind:?}");
+                                }
+                            }
+                            for c in 0..ch {
+                                let bits = |b: &Biquad| {
+                                    [b.x1[c], b.x2[c], b.y1[c], b.y2[c]].map(f32::to_bits)
+                                };
+                                assert_eq!(bits(&bq), bits(&plain), "{kind:?} ch {ch} block {b}");
+                                if mid.is_some() {
+                                    assert_eq!(bits(&fast), bits(&plain), "{kind:?} ch {ch} {b}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The claim the fast form rests on, for the kinds that make it.
+    #[test]
+    fn pass_filters_are_mirrored() {
+        for f0 in [20.0f32, 80.0, 1_000.0, 7_000.0] {
+            let of = |k| Coefficients::design(k, 16_000).unwrap().mirrored();
+            assert_eq!(of(BiquadKind::LowPass { f0, q: 0.7 }), Some(Mid::Plus));
+            assert_eq!(of(BiquadKind::HighPass { f0, q: 0.7 }), Some(Mid::Minus));
+            assert_eq!(of(BiquadKind::Notch { f0, q: 0.7 }), Some(Mid::Free));
         }
     }
 
