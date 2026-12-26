@@ -55,7 +55,7 @@ impl WavWriter {
         let (riff_off, data_off) = self.header.size_field_offsets();
         file.seek(SeekFrom::Start(riff_off as u64))
             .map_err(|_| Error::Hardware)?;
-        file.write_all(&(header_len - 8 + data).to_le_bytes())
+        file.write_all(&(header_len - 8).saturating_add(data).to_le_bytes())
             .map_err(|_| Error::Hardware)?;
         file.seek(SeekFrom::Start(data_off as u64))
             .map_err(|_| Error::Hardware)?;
@@ -114,6 +114,21 @@ pub fn read_all(path: impl AsRef<Path>) -> Result<(WavHeader, Vec<u8>)> {
 mod tests {
     use super::*;
     use rusty_esp_audio_core::esp_core::time::Micros;
+
+    /// More than 4 GiB recorded: `finish` runs from `Drop` too, so an
+    /// overflow there is an abort, and a wrapped RIFF size is a file of 34
+    /// bytes to a reader.
+    #[test]
+    fn a_payload_over_four_gib_saturates_both_sizes() {
+        let path = std::env::temp_dir().join(format!("janus-wav-big-{}.wav", std::process::id()));
+        let mut w = WavWriter::create(&path, PcmFormat::PCM16_16K_MONO).unwrap();
+        w.data_len = 5 << 30;
+        assert_eq!(w.finish().unwrap(), 44 + (5 << 30));
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(&b[4..8], &u32::MAX.to_le_bytes());
+        assert_eq!(&b[40..44], &(u32::MAX - 1).to_le_bytes());
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn writes_patches_and_reads_back() {
