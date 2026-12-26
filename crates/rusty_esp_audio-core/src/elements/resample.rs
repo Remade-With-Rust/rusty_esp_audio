@@ -144,8 +144,16 @@ fn resample<const CH: usize>(
             }
             held = idx;
         }
-        let frac = frac_q32(rem, ratio.out_r);
         let o = &mut dst[k * CH..k * CH + CH];
+        // On an input frame: every output of an integer decimation (48k ->
+        // 16k), every third of 16k -> 48k. No phase and no products.
+        if rem == 0 {
+            for c in 0..CH {
+                o[c] = x0[c] as i16;
+            }
+            return;
+        }
+        let frac = frac_q32(rem, ratio.out_r);
         for c in 0..CH {
             o[c] = lerp(x0[c], dx[c], frac);
         }
