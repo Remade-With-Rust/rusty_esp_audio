@@ -235,8 +235,8 @@ impl Element for LinearResampler {
         let frame = |i: usize, c: usize| -> i16 { get_i16(&input.data[i * fb + c * 2..]) };
         if !self.primed {
             // The stream starts at the first frame: emit it at phase zero.
-            for c in 0..ch {
-                self.last[c] = frame(0, c);
+            for (c, l) in self.last[..ch].iter_mut().enumerate() {
+                *l = frame(0, c);
             }
             self.primed = true;
             (self.skip, self.rem) = (1, 0); // shifted position 1 = frame(0)
@@ -267,8 +267,8 @@ impl Element for LinearResampler {
             }
         });
         // Carry the last frame and rebase the phase onto it.
-        for c in 0..ch {
-            self.last[c] = frame(in_frames - 1, c);
+        for (c, l) in self.last[..ch].iter_mut().enumerate() {
+            *l = frame(in_frames - 1, c);
         }
         (self.skip, self.rem) = next;
         Ok(written * fb)
