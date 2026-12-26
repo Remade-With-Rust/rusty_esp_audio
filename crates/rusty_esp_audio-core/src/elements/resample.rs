@@ -26,12 +26,12 @@ use crate::{get_i16, put_i16};
 pub struct LinearResampler {
     in_rate: u32,
     out_rate: u32,
-    /// Reduced ratio.
-    in_r: u64,
-    out_r: u64,
-    /// Position of the next output frame in units of `1/out_r` input frames,
-    /// in the shifted coordinate where 0 is `last` and `k` is `frame(k − 1)`.
-    num: u64,
+    ratio: Ratio,
+    /// Position of the next output frame, in the shifted coordinate where 0
+    /// is `last` and `k` is `frame(k − 1)`: whole input frames, and the rest
+    /// in units of `1/out_r`.
+    skip: u32,
+    rem: u32,
     last: [i16; MAX_CHANNELS],
     primed: bool,
 }
@@ -44,6 +44,16 @@ pub struct LinearResampler {
 // ESP32-S3 (2026-09-19): two `quou` on a small divisor are already cheap, and
 // the indexed load plus the branch selecting it cost more than they save.
 
+/// The reduced ratio `in_r : out_r`, as one output frame steps it: `whole`
+/// input frames and `part / out_r` of one more. Both fit a machine word, so
+/// the walk needs no 64-bit position.
+#[derive(Debug, Clone, Copy)]
+struct Ratio {
+    out_r: u32,
+    whole: u32,
+    part: u32,
+}
+
 /// `(rem << 32) / out_r`, the interpolation phase as Q32.
 ///
 /// A 64-bit division is a LIBCALL on a 32-bit core. `out_r` is a *reduced*
@@ -52,14 +62,57 @@ pub struct LinearResampler {
 /// `rem < out_r`, so the quotient's high half is `(rem << 16) / out_r` and
 /// the low half is that remainder shifted and divided again.
 #[inline]
-fn frac_q32(rem: u64, out_r: u64) -> u64 {
+fn frac_q32(rem: u32, out_r: u32) -> u32 {
     if out_r < 0x1_0000 {
-        let d = out_r as u32;
-        let hi = (rem as u32) << 16;
-        let (q1, r1) = (hi / d, hi % d);
-        u64::from((q1 << 16) | ((r1 << 16) / d))
+        let hi = rem << 16;
+        let (q1, r1) = (hi / out_r, hi % out_r);
+        (q1 << 16) | ((r1 << 16) / out_r)
     } else {
-        (rem << 32) / out_r
+        ((u64::from(rem) << 32) / u64::from(out_r)) as u32
+    }
+}
+
+/// `x0 + (dx·frac + 2^31) >> 32`.
+#[inline(always)]
+fn lerp(x0: i32, dx: i32, frac: u32) -> i16 {
+    (x0 + ((i64::from(dx) * i64::from(frac) + (1 << 31)) >> 32) as i32) as i16
+}
+
+/// Call `emit(k, idx, rem)` for every output frame `k` whose right endpoint
+/// `idx` is one of `in_frames`, and return how many there were and the
+/// position left for the next block.
+///
+/// The one comparison per frame, of the step against the input frames left,
+/// both ends the loop and gives the next block's start.
+#[inline(always)]
+fn walk(
+    ratio: Ratio,
+    (skip, mut rem): (u32, u32),
+    in_frames: usize,
+    mut emit: impl FnMut(usize, usize, u32),
+) -> (usize, (u32, u32)) {
+    let mut idx = skip as usize;
+    if idx >= in_frames {
+        return (0, ((idx - in_frames) as u32, rem));
+    }
+    // `rem + part` could pass 2^32 at absurd rates; this side of it cannot.
+    let wrap = ratio.out_r - ratio.part;
+    let mut k = 0usize;
+    loop {
+        emit(k, idx, rem);
+        k += 1;
+        let mut step = ratio.whole;
+        if rem >= wrap {
+            rem -= wrap;
+            step += 1;
+        } else {
+            rem += ratio.part;
+        }
+        let left = in_frames - idx;
+        if step as usize >= left {
+            return (k, ((step as usize - left) as u32, rem));
+        }
+        idx += step as usize;
     }
 }
 
@@ -68,40 +121,25 @@ fn frac_q32(rem: u64, out_r: u64) -> u64 {
 /// One halfword load per endpoint and one halfword store per output frame,
 /// where the byte form needs two loads plus a shift and an or, and two
 /// stores. The arithmetic is untouched, so the byte loop in `process` stays
-/// the oracle. Returns the output frames written; `num` is advanced in place.
+/// the oracle.
 fn resample_mono(
     src: &[i16],
     dst: &mut [i16],
     last0: i16,
-    in_r: u64,
-    out_r: u64,
-    end: u64,
-    num: &mut u64,
-) -> usize {
-    let mut written = 0usize;
-    let mut idx = (*num / out_r) as usize;
-    let mut rem = *num % out_r;
+    ratio: Ratio,
+    at: (u32, u32),
+) -> (usize, (u32, u32)) {
     // The endpoints are a function of `idx` alone, and `idx` holds still for
     // several output frames when upsampling -- three at 16k -> 48k.
-    let (mut held, mut x0, mut dx) = (usize::MAX, 0i64, 0i64);
-    while *num < end {
-        let frac = frac_q32(rem, out_r);
+    let (mut held, mut x0, mut dx) = (usize::MAX, 0i32, 0i32);
+    walk(ratio, at, src.len(), |k, idx, rem| {
         if idx != held {
-            x0 = i64::from(if idx == 0 { last0 } else { src[idx - 1] });
-            dx = i64::from(src[idx]) - x0;
+            x0 = i32::from(if idx == 0 { last0 } else { src[idx - 1] });
+            dx = i32::from(src[idx]) - x0;
             held = idx;
         }
-        let y = x0 + ((dx * frac as i64 + (1 << 31)) >> 32);
-        dst[written] = y as i16;
-        written += 1;
-        *num += in_r;
-        rem += in_r;
-        while rem >= out_r {
-            rem -= out_r;
-            idx += 1;
-        }
-    }
-    written
+        dst[k] = lerp(x0, dx, frac_q32(rem, ratio.out_r));
+    })
 }
 
 const fn gcd(mut a: u64, mut b: u64) -> u64 {
@@ -120,12 +158,21 @@ impl LinearResampler {
             return Err(Error::InvalidFormat);
         }
         let g = gcd(u64::from(in_rate), u64::from(out_rate));
+        // Reduced from `u32` rates, so both fit back.
+        let (in_r, out_r) = (
+            (u64::from(in_rate) / g) as u32,
+            (u64::from(out_rate) / g) as u32,
+        );
         Ok(LinearResampler {
             in_rate,
             out_rate,
-            in_r: u64::from(in_rate) / g,
-            out_r: u64::from(out_rate) / g,
-            num: 0,
+            ratio: Ratio {
+                out_r,
+                whole: in_r / out_r,
+                part: in_r % out_r,
+            },
+            skip: 0,
+            rem: 0,
             last: [0; MAX_CHANNELS],
             primed: false,
         })
@@ -164,7 +211,8 @@ impl Element for LinearResampler {
             out[..input.data.len()].copy_from_slice(input.data);
             return Ok(input.data.len());
         }
-        require_room(out, self.max_output_frames(in_frames) * fb)?;
+        let cap = self.max_output_frames(in_frames) * fb;
+        require_room(out, cap)?;
 
         let frame = |i: usize, c: usize| -> i16 { get_i16(&input.data[i * fb + c * 2..]) };
         if !self.primed {
@@ -173,101 +221,41 @@ impl Element for LinearResampler {
                 self.last[c] = frame(0, c);
             }
             self.primed = true;
-            self.num = self.out_r; // shifted position 1 = frame(0)
+            (self.skip, self.rem) = (1, 0); // shifted position 1 = frame(0)
         }
         // Interpolation needs frame(idx) to exist, i.e. shifted idx < in_frames.
-        let end = in_frames as u64 * self.out_r;
+        let at = (self.skip, self.rem);
 
         // FAST ARM: mono over aligned samples. The byte loop below is the
         // oracle and takes stereo, misaligned buffers and big-endian targets.
         if ch == 1 {
-            let cap = self.max_output_frames(in_frames) * fb;
             if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..cap])) {
-                let written = resample_mono(
-                    src,
-                    dst,
-                    self.last[0],
-                    self.in_r,
-                    self.out_r,
-                    end,
-                    &mut self.num,
-                );
+                let (written, next) = resample_mono(src, dst, self.last[0], self.ratio, at);
                 self.last[0] = src[in_frames - 1];
-                self.num -= end;
+                (self.skip, self.rem) = next;
                 return Ok(written * fb);
             }
         }
 
-        let mut written = 0usize;
-        // `num` only ever advances by `in_r`, so its quotient and remainder by
-        // `out_r` can be CARRIED instead of recomputed. That retires two
-        // 64-bit divisions per output frame -- and a 64-bit division on this
-        // core is a libcall, not an instruction -- for a compare and a
-        // subtract per whole input frame crossed.
-        let mut idx = (self.num / self.out_r) as usize;
-        let mut rem = self.num % self.out_r;
-        // The mono arm's cached interpolation endpoints; `held` is the `idx`
-        // they were read for, and `usize::MAX` is never a valid frame index.
-        let (mut held, mut x0, mut dx) = (usize::MAX, 0i64, 0i64);
-        while self.num < end {
-            // The last 64-bit division, and the one that costs: a libcall on
-            // this core. When `out_r` fits 16 bits -- it is a REDUCED rate
-            // ratio, so 48 000 is already an extreme -- the same quotient
-            // comes out of two 32-bit divisions, which are instructions.
-            // Long division in base 2^16: `rem < out_r`, so the quotient's
-            // high half is `(rem << 16) / out_r` and the low half is that
-            // remainder shifted and divided again.
-            let frac = frac_q32(rem, self.out_r);
-            // Mono is the voice path, and it is where the generic form costs
-            // most: `frame` multiplies by a runtime frame size and re-derives
-            // the channel offset for a loop that runs ONCE.
-            if ch == 1 {
-                // The two endpoints are a function of `idx` alone, and when
-                // upsampling `idx` holds still for several output frames --
-                // three of them at 16k -> 48k. Re-reading them per output
-                // frame pays two bounds-checked loads and a byte assembly each
-                // to fetch what has not changed.
-                if idx != held {
-                    x0 = i64::from(if idx == 0 {
-                        self.last[0]
-                    } else {
-                        get_i16(&input.data[(idx - 1) * 2..])
-                    });
-                    dx = i64::from(get_i16(&input.data[idx * 2..])) - x0;
-                    held = idx;
-                }
-                let y = x0 + ((dx * frac as i64 + (1 << 31)) >> 32);
-                put_i16(&mut out[written * 2..], y as i16);
-            } else {
-                for c in 0..ch {
-                    let x0 = i64::from(if idx == 0 {
-                        self.last[c]
-                    } else {
-                        frame(idx - 1, c)
-                    });
-                    let x1 = i64::from(frame(idx, c));
-                    let y = x0 + (((x1 - x0) * frac as i64 + (1 << 31)) >> 32);
-                    put_i16(&mut out[written * fb + c * 2..], y as i16);
-                }
+        let (ratio, last) = (self.ratio, self.last);
+        let (written, next) = walk(ratio, at, in_frames, |k, idx, rem| {
+            let frac = frac_q32(rem, ratio.out_r);
+            for c in 0..ch {
+                let x0 = i32::from(if idx == 0 { last[c] } else { frame(idx - 1, c) });
+                let dx = i32::from(frame(idx, c)) - x0;
+                put_i16(&mut out[k * fb + c * 2..], lerp(x0, dx, frac));
             }
-            written += 1;
-            self.num += self.in_r;
-            rem += self.in_r;
-            while rem >= self.out_r {
-                rem -= self.out_r;
-                idx += 1;
-            }
-        }
+        });
         // Carry the last frame and rebase the phase onto it.
         for c in 0..ch {
             self.last[c] = frame(in_frames - 1, c);
         }
-        self.num -= end;
+        (self.skip, self.rem) = next;
         Ok(written * fb)
     }
 
     fn reset(&mut self) {
-        self.num = 0;
+        (self.skip, self.rem) = (0, 0);
         self.primed = false;
         self.last = [0; MAX_CHANNELS];
     }
@@ -287,6 +275,84 @@ mod tests {
         let mut out = vec![0u8; rs.max_output_bytes(fmt, bytes.len())];
         let n = rs.process(blk, &mut out).unwrap();
         out[..n].chunks_exact(2).map(get_i16).collect()
+    }
+
+    /// Output frame `k` of the whole stream is at input position
+    /// `k·in/out`: every sample checked against that, whatever the blocks,
+    /// in both arms, at ratios from the usual to the absurd.
+    #[test]
+    fn matches_the_closed_form_across_blocks() {
+        let mut lcg = 5u32;
+        for (a, b) in [
+            (16_000u32, 48_000u32),
+            (48_000, 16_000),
+            (44_100, 16_000),
+            (16_000, 44_100),
+            (44_100, 48_000),
+            (48_000, 44_100),
+            (16_000, 24_000),
+            (7, 3),
+            (99_991, 65_537),
+            (65_537, 99_991),
+            (200_003, 1),
+            (4_000_000_007, 4_294_967_291),
+            (4_294_967_291, 4_000_000_007),
+            (4_294_967_295, 1),
+        ] {
+            for ch in [1usize, 2] {
+                let f = PcmFormat::new(a, ch as u8, PcmFormat::PCM16_16K_MONO.sample).unwrap();
+                let pcm: Vec<i16> = (0..900 * ch)
+                    .map(|i| {
+                        lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        match i / 300 {
+                            0 => (lcg >> 16) as i16,
+                            1 if (i / ch) % 2 == 0 => i16::MAX,
+                            _ => i16::MIN,
+                        }
+                    })
+                    .collect();
+                for off in [0usize, 1] {
+                    let mut rs = LinearResampler::new(a, b).unwrap();
+                    let mut got = Vec::new();
+                    let mut rest = &pcm[..];
+                    for n in [1usize, 1, 2, 3, 160, 1, 320, 7, 405] {
+                        let (now, later) = rest.split_at(n * ch);
+                        rest = later;
+                        let mut bytes = vec![0u8; now.len() * 2 + 1];
+                        for (b, s) in bytes[off..].chunks_exact_mut(2).zip(now) {
+                            put_i16(b, *s);
+                        }
+                        let data = &bytes[off..off + now.len() * 2];
+                        let block = PcmBlock::new(f, Micros::ZERO, data).unwrap();
+                        let mut out = vec![0u8; rs.max_output_bytes(f, data.len()) + 1];
+                        let n = rs.process(block, &mut out[off..]).unwrap();
+                        got.extend(out[off..off + n].chunks_exact(2).map(get_i16));
+                    }
+                    assert!(rest.is_empty());
+                    let (a, b) = (u128::from(a), u128::from(b));
+                    let mut want = Vec::new();
+                    // The first frame is `last` as well, so position 0 is it
+                    // and a frame needs the one after it to exist.
+                    for k in 0u128.. {
+                        let i = k * a / b;
+                        if i >= 900 {
+                            break;
+                        }
+                        let i = i as usize;
+                        let frac = ((k * a % b) << 32) / b;
+                        for c in 0..ch {
+                            let x0 = i128::from(pcm[i * ch + c]);
+                            let x1 = match pcm.get((i + 1) * ch + c) {
+                                Some(x) => i128::from(*x),
+                                None => break,
+                            };
+                            want.push((x0 + (((x1 - x0) * frac as i128 + (1 << 31)) >> 32)) as i16);
+                        }
+                    }
+                    assert_eq!(got, want, "{a} -> {b} ch {ch} off {off}");
+                }
+            }
+        }
     }
 
     #[test]
