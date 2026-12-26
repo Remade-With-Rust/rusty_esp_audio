@@ -42,6 +42,33 @@ pub const STEP_TABLE: [i32; 89] = [
 /// Step-index adjustment per nibble.
 pub const INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
 
+/// What a nibble's low three bits do in each of the 89 states: the reference
+/// expansion in the low half and eight times the next step index, which is
+/// the next state's row, in the high half.
+///
+/// The expansion is three tests, two shifts and up to three additions, and
+/// the index is a second table, a sum and a clamp at both ends. All of it is
+/// a function of (step index, magnitude). 2 848 bytes, read-only.
+static TRANSITION: [u32; 89 * 8] = {
+    let mut t = [0u32; 89 * 8];
+    let mut i = 0;
+    while i < t.len() {
+        let mag = (i % 8) as u8;
+        let next = (i / 8) as i32 + INDEX_TABLE[mag as usize] as i32;
+        let next = if next < 0 {
+            0
+        } else if next > 88 {
+            88
+        } else {
+            next
+        };
+        let d = ChannelState::diff_reference(STEP_TABLE[i / 8], mag);
+        t[i] = d as u32 | (next as u32 * 8) << 16;
+        i += 1;
+    }
+    t
+};
+
 /// How the encoder updates its prediction after each nibble.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PredictionRule {
@@ -259,6 +286,28 @@ fn encode_words<const CH: usize, const EXACT: bool>(
         PredictionRule::FfmpegEncoder
     };
     let mut st = *state;
+    if EXACT {
+        let (mut p, mut row) = (st.predictor, usize::from(st.step_index) * 8);
+        for (i, o) in pcm
+            .chunks_exact(16 * CH)
+            .zip(words.chunks_exact_mut(4 * CH))
+        {
+            let mut word = 0u32;
+            for f in i.chunks_exact(2 * CH) {
+                let delta = i32::from(get_i16(&f[c * 2..])) - p;
+                let step = STEP_TABLE[row / 8] as u32;
+                let mag = (delta.unsigned_abs() * 4 / step).min(7);
+                p = follow(p, &mut row, mag, delta >> 31);
+                word = (word >> 4) | ((mag | (delta as u32 >> 31) << 3) << 28);
+            }
+            o[c * 4..c * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        *state = ChannelState {
+            predictor: p,
+            step_index: (row / 8) as u8,
+        };
+        return;
+    }
     for (i, o) in pcm
         .chunks_exact(16 * CH)
         .zip(words.chunks_exact_mut(4 * CH))
@@ -273,8 +322,19 @@ fn encode_words<const CH: usize, const EXACT: bool>(
     *state = st;
 }
 
+/// One [`TRANSITION`]: the new prediction for magnitude `mag` and `sign` (0
+/// or -1), with `row` moved to the next state.
+#[inline(always)]
+fn follow(p: i32, row: &mut usize, mag: u32, sign: i32) -> i32 {
+    let t = TRANSITION[*row + mag as usize];
+    *row = (t >> 16) as usize;
+    let d = (t & 0xFFFF) as i32;
+    (p + ((d ^ sign) - sign)).clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+}
+
 /// Channel `c` of `CH`: the inverse walk of [`encode_words`].
-fn decode_words<const CH: usize>(mut st: ChannelState, c: usize, words: &[u8], out: &mut [u8]) {
+fn decode_words<const CH: usize>(st: ChannelState, c: usize, words: &[u8], out: &mut [u8]) {
+    let (mut p, mut row) = (st.predictor, usize::from(st.step_index) * 8);
     for (i, o) in words
         .chunks_exact(4 * CH)
         .zip(out.chunks_exact_mut(16 * CH))
@@ -282,7 +342,8 @@ fn decode_words<const CH: usize>(mut st: ChannelState, c: usize, words: &[u8], o
         let w = &i[c * 4..c * 4 + 4];
         let mut word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         for f in o.chunks_exact_mut(2 * CH) {
-            put_i16(&mut f[c * 2..], st.decode((word & 15) as u8));
+            p = follow(p, &mut row, word & 7, ((word << 28) as i32) >> 31);
+            put_i16(&mut f[c * 2..], p as i16);
             word >>= 4;
         }
     }
