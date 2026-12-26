@@ -44,7 +44,13 @@ impl Default for AgcConfig {
     }
 }
 
-/// `round_sat16(f32::from(x) * lin)` with the factor taken apart once.
+/// One sample times the block's linear gain.
+#[inline(always)]
+fn scaled(lin: f32, x: i16) -> i16 {
+    round_sat16(f32::from(x) * lin)
+}
+
+/// [`scaled`] for a core with no FPU, with the factor taken apart once.
 ///
 /// The float form converts, multiplies, adds the rounding bias, tests the
 /// result three times and converts back, for every sample, when the only
@@ -225,12 +231,19 @@ impl Element for Agc {
             let mut ci = src.chunks_exact(8);
             let mut co = dst.chunks_exact_mut(8);
             for (i, o) in ci.by_ref().zip(co.by_ref()) {
-                for k in 0..8 {
-                    o[k] = round_sat16(f32::from(i[k]) * lin);
-                }
+                // Written out: a size build keeps `for k in 0..8` as a loop,
+                // and it costs a counter and an address a sample.
+                o[0] = scaled(lin, i[0]);
+                o[1] = scaled(lin, i[1]);
+                o[2] = scaled(lin, i[2]);
+                o[3] = scaled(lin, i[3]);
+                o[4] = scaled(lin, i[4]);
+                o[5] = scaled(lin, i[5]);
+                o[6] = scaled(lin, i[6]);
+                o[7] = scaled(lin, i[7]);
             }
             for (i, o) in ci.remainder().iter().zip(co.into_remainder().iter_mut()) {
-                *o = round_sat16(f32::from(*i) * lin);
+                *o = scaled(lin, *i);
             }
             return Ok(n);
         }
