@@ -277,6 +277,17 @@ pub(crate) fn sat16(v: i32) -> i16 {
     v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
 
+/// Whether an `f32` operation is a library call on this target: a RISC-V core
+/// with no F extension (ESP32-C3, C6, H2). Forms that trade float operations
+/// for integer ones are taken only then; with an FPU they cost more than they
+/// save.
+///
+/// `target_feature = "f"` cannot say it: stable `rustc` never sets that name,
+/// so it reads false on a P4 as well. `zicsr` is visible, F implies it, and
+/// the targets for the chips without F do not have it.
+pub(crate) const SOFT_FLOAT: bool =
+    cfg!(all(target_arch = "riscv32", not(target_feature = "zicsr")));
+
 /// Round an `f32` to the nearest `i16`, ties away from zero, saturating.
 #[inline]
 pub(crate) fn round_sat16(v: f32) -> i16 {
