@@ -28,6 +28,8 @@
 
 use rusty_esp_core::error::{Error, Result};
 
+use crate::{get_i16, put_i16};
+
 /// The 89-entry step table (IMA / Microsoft / ffmpeg).
 pub const STEP_TABLE: [i32; 89] = [
     7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
@@ -220,33 +222,69 @@ impl Encoder {
         if out.len() < need {
             return Err(Error::BufferTooSmall { needed: need });
         }
-        let sample = |frame: usize, c: usize| -> i16 {
-            let i = (frame * ch + c) * 2;
-            i16::from_le_bytes([pcm[i], pcm[i + 1]])
-        };
-        let mut w = 0usize;
-        for c in 0..ch {
-            let first = sample(0, c);
-            self.state[c].predictor = i32::from(first);
-            out[w..w + 2].copy_from_slice(&first.to_le_bytes());
-            out[w + 2] = self.state[c].step_index;
-            out[w + 3] = 0;
-            w += 4;
+        let (first, pcm) = pcm.split_at(ch * 2);
+        let (head, words) = out[..need].split_at_mut(ch * 4);
+        for (c, h) in head.chunks_exact_mut(4).enumerate() {
+            let s = get_i16(&first[c * 2..]);
+            self.state[c].predictor = i32::from(s);
+            h[..2].copy_from_slice(&s.to_le_bytes());
+            h[2] = self.state[c].step_index;
+            h[3] = 0;
         }
-        let groups = (self.frames_per_block - 1) / 8;
-        for g in 0..groups {
-            for c in 0..ch {
-                let base = 1 + g * 8;
-                for j in 0..4 {
-                    let lo = self.state[c].encode(sample(base + j * 2, c), self.rule);
-                    let hi = self.state[c].encode(sample(base + j * 2 + 1, c), self.rule);
-                    out[w] = lo | (hi << 4);
-                    w += 1;
-                }
+        for (c, st) in self.state.iter_mut().enumerate().take(ch) {
+            // The rule and the channel count hold for the whole block.
+            match (ch, self.rule) {
+                (1, PredictionRule::DecoderExact) => encode_words::<1, true>(st, 0, pcm, words),
+                (1, PredictionRule::FfmpegEncoder) => encode_words::<1, false>(st, 0, pcm, words),
+                (_, PredictionRule::DecoderExact) => encode_words::<2, true>(st, c, pcm, words),
+                (_, PredictionRule::FfmpegEncoder) => encode_words::<2, false>(st, c, pcm, words),
             }
         }
         self.blocks += 1;
-        Ok(w)
+        Ok(need)
+    }
+}
+
+/// Channel `c` of `CH`: every group of eight frames after the header into its
+/// word, first sample in the low nibble. The state is a local for the walk.
+fn encode_words<const CH: usize, const EXACT: bool>(
+    state: &mut ChannelState,
+    c: usize,
+    pcm: &[u8],
+    words: &mut [u8],
+) {
+    let rule = if EXACT {
+        PredictionRule::DecoderExact
+    } else {
+        PredictionRule::FfmpegEncoder
+    };
+    let mut st = *state;
+    for (i, o) in pcm
+        .chunks_exact(16 * CH)
+        .zip(words.chunks_exact_mut(4 * CH))
+    {
+        let mut word = 0u32;
+        for f in i.chunks_exact(2 * CH) {
+            let n = st.encode(get_i16(&f[c * 2..]), rule);
+            word = (word >> 4) | (u32::from(n) << 28);
+        }
+        o[c * 4..c * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    *state = st;
+}
+
+/// Channel `c` of `CH`: the inverse walk of [`encode_words`].
+fn decode_words<const CH: usize>(mut st: ChannelState, c: usize, words: &[u8], out: &mut [u8]) {
+    for (i, o) in words
+        .chunks_exact(4 * CH)
+        .zip(out.chunks_exact_mut(16 * CH))
+    {
+        let w = &i[c * 4..c * 4 + 4];
+        let mut word = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        for f in o.chunks_exact_mut(2 * CH) {
+            put_i16(&mut f[c * 2..], st.decode((word & 15) as u8));
+            word >>= 4;
+        }
     }
 }
 
@@ -295,37 +333,25 @@ impl Decoder {
             return Err(Error::BufferTooSmall { needed: need });
         }
         let mut state = [ChannelState::default(); MAX_CHANNELS];
-        let mut r = 0usize;
-        let put = |out: &mut [u8], frame: usize, c: usize, v: i16| {
-            let i = (frame * ch + c) * 2;
-            out[i..i + 2].copy_from_slice(&v.to_le_bytes());
-        };
-        for (c, st) in state.iter_mut().enumerate().take(ch) {
-            let first = i16::from_le_bytes([block[r], block[r + 1]]);
-            let idx = block[r + 2];
+        let (head, words) = block.split_at(ch * 4);
+        let (first, pcm) = out[..need].split_at_mut(ch * 2);
+        for (c, (st, h)) in state.iter_mut().zip(head.chunks_exact(4)).enumerate() {
+            let s = get_i16(h);
+            let idx = h[2];
             if idx > 88 {
                 return Err(Error::Corrupt);
             }
             *st = ChannelState {
-                predictor: i32::from(first),
+                predictor: i32::from(s),
                 step_index: idx,
             };
-            put(out, 0, c, first);
-            r += 4;
+            put_i16(&mut first[c * 2..], s);
         }
-        let groups = (self.frames_per_block - 1) / 8;
-        for g in 0..groups {
-            for (c, st) in state.iter_mut().enumerate().take(ch) {
-                let base = 1 + g * 8;
-                for j in 0..4 {
-                    let byte = block[r];
-                    r += 1;
-                    let a = st.decode(byte & 0x0F);
-                    let b = st.decode(byte >> 4);
-                    put(out, base + j * 2, c, a);
-                    put(out, base + j * 2 + 1, c, b);
-                }
-            }
+        if ch == 1 {
+            decode_words::<1>(state[0], 0, words, pcm);
+        } else {
+            decode_words::<2>(state[0], 0, words, pcm);
+            decode_words::<2>(state[1], 1, words, pcm);
         }
         self.blocks += 1;
         Ok(need)
@@ -452,6 +478,75 @@ mod tests {
         enc.encode_block(&pcm, &mut blk2).unwrap();
         assert!(blk2[2] > 0, "left step index should have climbed");
         assert_eq!(blk2[6], 0, "right stayed at 0 (nibble 0 is -1 clamped)");
+    }
+
+    /// The block loops as they were, indexed sample by sample, as the oracle
+    /// for the walks that replaced them.
+    #[test]
+    fn block_walks_match_the_indexed_loops() {
+        let mut lcg = 3u32;
+        for ch in [1usize, 2] {
+            for rule in [PredictionRule::DecoderExact, PredictionRule::FfmpegEncoder] {
+                for frames in [9usize, 17, 505, 1017] {
+                    let mut enc = Encoder::with_rule(ch as u8, frames, rule).unwrap();
+                    let mut dec = Decoder::new(ch as u8, frames).unwrap();
+                    let mut st = [ChannelState::default(); MAX_CHANNELS];
+                    for block in 0..6u32 {
+                        let samples: Vec<i16> = (0..frames * ch)
+                            .map(|i| {
+                                lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                                match block {
+                                    0 => (lcg >> 16) as i16,
+                                    1 => 0,
+                                    2 if (i / ch) % 2 == 0 => i16::MAX,
+                                    2 => i16::MIN,
+                                    _ => ((lcg >> 16) as i16) >> (block * 2),
+                                }
+                            })
+                            .collect();
+                        let mut want = Vec::new();
+                        for c in 0..ch {
+                            st[c].predictor = i32::from(samples[c]);
+                            want.extend_from_slice(&samples[c].to_le_bytes());
+                            want.extend_from_slice(&[st[c].step_index, 0]);
+                        }
+                        for g in 0..(frames - 1) / 8 {
+                            for (c, s) in st.iter_mut().enumerate().take(ch) {
+                                for j in 0..4 {
+                                    let at = |k: usize| samples[(1 + g * 8 + j * 2 + k) * ch + c];
+                                    let lo = s.encode(at(0), rule);
+                                    want.push(lo | (s.encode(at(1), rule) << 4));
+                                }
+                            }
+                        }
+                        let mut got = vec![0xAAu8; want.len() + 3];
+                        let n = enc.encode_block(&pcm_of(&samples), &mut got).unwrap();
+                        assert_eq!(&got[..n], &want[..], "ch {ch} {rule:?} {frames} {block}");
+                        assert_eq!(&got[n..], [0xAA; 3]);
+                        assert_eq!(enc.state, st);
+
+                        let mut ds = [ChannelState::default(); MAX_CHANNELS];
+                        let mut back = vec![0i16; frames * ch];
+                        for c in 0..ch {
+                            back[c] = samples[c];
+                            ds[c] = ChannelState {
+                                predictor: i32::from(samples[c]),
+                                step_index: want[c * 4 + 2],
+                            };
+                        }
+                        for (k, byte) in want[4 * ch..].iter().enumerate() {
+                            let c = (k / 4) % ch;
+                            let f = 1 + (k / (4 * ch)) * 8 + (k % 4) * 2;
+                            back[f * ch + c] = ds[c].decode(byte & 15);
+                            back[(f + 1) * ch + c] = ds[c].decode(byte >> 4);
+                        }
+                        let mut out = vec![0u8; frames * ch * 2];
+                        dec.decode_block(&want, &mut out).unwrap();
+                        assert_eq!(i16s(&out), back, "ch {ch} {rule:?} {frames} {block}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
