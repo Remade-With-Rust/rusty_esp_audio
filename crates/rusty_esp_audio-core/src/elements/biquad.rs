@@ -74,10 +74,9 @@ impl Coefficients {
         a2: 0.0,
     };
 
-    /// Design `kind` for sample rate `rate`. Computed in `f64` and rounded
-    /// to `f32` once, so the design matches a double-precision reference
-    /// as closely as `f32` allows. `f0` must lie in `(0, rate/2)`.
-    pub fn design(kind: BiquadKind, rate: u32) -> Result<Self> {
+    /// The corner, quality factor and sample rate `design` works from, or the
+    /// error it returns for them. This is every way `design` can fail.
+    fn in_band(kind: BiquadKind, rate: u32) -> Result<(f64, f64, f64)> {
         let fs = f64::from(rate);
         let (f0, q) = match kind {
             BiquadKind::LowPass { f0, q }
@@ -88,6 +87,14 @@ impl Coefficients {
         if f0.is_nan() || q.is_nan() || f0 <= 0.0 || f0 >= fs / 2.0 || q <= 0.0 {
             return Err(Error::InvalidFormat);
         }
+        Ok((f0, q, fs))
+    }
+
+    /// Design `kind` for sample rate `rate`. Computed in `f64` and rounded
+    /// to `f32` once, so the design matches a double-precision reference
+    /// as closely as `f32` allows. `f0` must lie in `(0, rate/2)`.
+    pub fn design(kind: BiquadKind, rate: u32) -> Result<Self> {
+        let (f0, q, fs) = Self::in_band(kind, rate)?;
         let w0 = core::f64::consts::TAU * f0 / fs;
         let cos_w0 = libm::cos(w0);
         let alpha = libm::sin(w0) / (2.0 * q);
@@ -201,7 +208,13 @@ impl Biquad {
 impl Element for Biquad {
     fn output_format(&self, input: PcmFormat) -> Result<PcmFormat> {
         require_i16(input)?;
-        Coefficients::design(self.kind, input.sample_rate_hz)?;
+        // `Pipeline::process` asks this once per block. The answer needs the
+        // band check, not the design: running `design` here cost an f64 sine,
+        // cosine and five divisions per block, all thrown away. And once the
+        // section is tuned to this rate the check has already passed.
+        if input.sample_rate_hz != self.rate || self.rate == 0 {
+            Coefficients::in_band(self.kind, input.sample_rate_hz)?;
+        }
         Ok(input)
     }
 
@@ -417,6 +430,45 @@ mod tests {
         let notch = BiquadKind::Notch { f0: 1000.0, q: 2.0 };
         assert!(steady_level(notch, 1000.0) < -40.0);
         assert!(steady_level(notch, 250.0).abs() < 0.2);
+    }
+
+    /// `output_format` no longer runs `design`; it must still say what
+    /// `design` says, before the first block, after a tuned one and after a
+    /// block at a rate the section cannot take.
+    #[test]
+    fn output_format_agrees_with_design() {
+        let odd = [f32::NAN, f32::INFINITY, -1.0, -0.0, 0.0, 1e-40];
+        let f0s = [20.0, 80.0, 3_999.9, 4_000.0, 8_000.0, 23_999.0, 24_000.0];
+        let rates = [0u32, 1, 8_000, 16_000, 48_000, u32::MAX];
+        for f0 in f0s.into_iter().chain(odd) {
+            for q in [0.5f32, 0.7, 8.0].into_iter().chain(odd) {
+                for kind in [
+                    BiquadKind::LowPass { f0, q },
+                    BiquadKind::HighPass { f0, q },
+                    BiquadKind::Notch { f0, q },
+                    BiquadKind::Peak {
+                        f0,
+                        q,
+                        gain_db: 3.0,
+                    },
+                ] {
+                    let mut bq = Biquad::new(kind);
+                    for tuned in rates {
+                        for rate in rates {
+                            let mut f = PcmFormat::PCM16_16K_MONO;
+                            f.sample_rate_hz = rate;
+                            assert_eq!(
+                                bq.output_format(f).err(),
+                                Coefficients::design(kind, rate).err(),
+                                "{kind:?} at {rate}, tuned to {}",
+                                bq.rate
+                            );
+                        }
+                        let _ = bq.retune(tuned);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
