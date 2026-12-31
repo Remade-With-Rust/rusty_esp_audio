@@ -1029,13 +1029,15 @@ dependencies = [
 
 [[package]]
 name = "rusty_esp_core"
-version = "0.1.2"
-source = "git+https://github.com/Remade-With-Rust/rusty_esp_core#bdc5bd467452618006b2ada5f3acbde97068ef0b"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb12b849e7dff56f2b29f05dadfa3254ceaf7c79de6ee9a13a953fb21a0cf4b1"
 
 [[package]]
 name = "rusty_esp_dsp"
-version = "0.1.1"
-source = "git+https://github.com/Remade-With-Rust/rusty_esp_dsp#608ba6600521ae871e0eb6e4885b12b079e703f3"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9f91657b7de450ebdcc4154c0f309d3468fd99211f185a44ce94dccc19a9b8d4"
 dependencies = [
  "libm",
  "rusty_esp_core",
@@ -1043,8 +1045,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_esp_dsp-esp"
-version = "0.1.1"
-source = "git+https://github.com/Remade-With-Rust/rusty_esp_dsp#608ba6600521ae871e0eb6e4885b12b079e703f3"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37dcd14663d36e93211562d51dc51cf76d152bb5f69ef8b734a387c5bcf6a5bd"
 dependencies = [
  "libm",
  "rusty_esp_core",

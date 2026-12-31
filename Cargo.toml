@@ -28,16 +28,15 @@ undocumented_unsafe_blocks = "deny"
 rusty_esp_audio-core = { path = "crates/rusty_esp_audio-core", version = "0.1.3", default-features = false }
 rusty_esp_audio-esp = { path = "crates/rusty_esp_audio-esp", version = "0.1.3", default-features = false }
 
-# Siblings in the Janus family are consumed BY GIT URL so this repo deploys on
-# its own. Inside the Janus umbrella folder, `.cargo/config.toml` patches the
-# URL to the sibling checkout, so local edits are visible without a push.
-rusty_esp_core = { version = "0.1", git = "https://github.com/Remade-With-Rust/rusty_esp_core", default-features = false }
-rusty_esp_dsp = { version = "0.1", git = "https://github.com/Remade-With-Rust/rusty_esp_dsp", default-features = false }
+# Siblings in the Janus family come from crates.io, by version, so this repo
+# deploys on its own.
+rusty_esp_core = { version = "0.1.5", default-features = false }
+rusty_esp_dsp = { version = "0.1.3", default-features = false }
 # The CHIP half of the kernel home. Optional, and off by default: with it
 # on, the elements below run `ee.*` twins on an ESP32-S3 and the scalar
 # oracle everywhere else, so this dependency does not cost a host build
 # anything and does not make the core track-specific.
-rusty_esp_dsp-esp = { version = "0.1", git = "https://github.com/Remade-With-Rust/rusty_esp_dsp", default-features = false }
+rusty_esp_dsp-esp = { version = "0.1.3", default-features = false }
 
 [profile.release]
 lto = "thin"
