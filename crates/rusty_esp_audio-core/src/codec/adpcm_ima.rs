@@ -225,11 +225,11 @@ impl Encoder {
             i16::from_le_bytes([pcm[i], pcm[i + 1]])
         };
         let mut w = 0usize;
-        for c in 0..ch {
+        for (c, state) in self.state.iter_mut().enumerate().take(ch) {
             let first = sample(0, c);
-            self.state[c].predictor = i32::from(first);
+            state.predictor = i32::from(first);
             out[w..w + 2].copy_from_slice(&first.to_le_bytes());
-            out[w + 2] = self.state[c].step_index;
+            out[w + 2] = state.step_index;
             out[w + 3] = 0;
             w += 4;
         }

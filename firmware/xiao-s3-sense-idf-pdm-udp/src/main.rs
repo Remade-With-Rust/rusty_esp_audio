@@ -30,7 +30,6 @@
 //!
 //! Lines are prefixed `MIC` and `WAV` so a monitor can parse them.
 
-use std::fmt::Write as _;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -183,9 +182,6 @@ fn stream(
             continue;
         };
         let level = rms_dbfs_i16(out.data);
-        // RMS hides clipping, and a front end with make-up gain is exactly
-        // where clipping appears. `peak_abs_i16` is 32 768 at full scale.
-        let peak = as_i16(out.data).map_or(0, peak_abs_i16);
         vad.judge(level);
         if tx.write(out).is_err() {
             dropped += 1;
@@ -193,6 +189,11 @@ fn stream(
         blocks += 1;
         if blocks % 50 == 0 {
             let secs = started.elapsed().as_secs_f32().max(0.001);
+            // RMS hides clipping, and a front end with make-up gain is exactly
+            // where clipping appears. `peak_abs_i16` is 32 768 at full scale.
+            // It is this block's peak, so the 49 blocks that print nothing do
+            // not look for theirs.
+            let peak = as_i16(out.data).map_or(0, peak_abs_i16);
             println!(
                 "MIC blocks={blocks} rate={:.2}/s dropped={dropped} level={level:.1}dBFS peak={peak} speech={}/{} short_reads={}",
                 blocks as f32 / secs,
@@ -313,12 +314,17 @@ fn bench(
 /// pick them out of the log.
 fn dump_hex(bytes: &[u8]) {
     const PER_LINE: usize = 64;
-    let mut line = String::with_capacity(PER_LINE * 2);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut line = [0u8; PER_LINE * 2];
     for chunk in bytes.chunks(PER_LINE) {
-        line.clear();
-        for b in chunk {
-            let _ = write!(line, "{b:02x}");
+        // Two table reads a byte. `write!("{b:02x}")` runs the formatter for
+        // each of the 64 044 bytes of a dump, and `String::push` asks of every
+        // digit how long it is in UTF-8 and whether the line has to grow.
+        for (b, digits) in chunk.iter().zip(line.chunks_exact_mut(2)) {
+            digits[0] = HEX[usize::from(b >> 4)];
+            digits[1] = HEX[usize::from(b & 15)];
         }
-        println!("WAVDATA {line}");
+        let text = core::str::from_utf8(&line[..chunk.len() * 2]);
+        println!("WAVDATA {}", text.expect("hex digits are ASCII"));
     }
 }

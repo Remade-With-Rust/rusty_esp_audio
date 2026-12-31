@@ -135,8 +135,11 @@ impl LinearResampler {
     #[must_use]
     pub fn max_output_frames(&self, in_frames: usize) -> usize {
         // frames · out/in, rounded up, plus one for the phase carried in.
-        ((in_frames as u64 * u64::from(self.out_rate)).div_ceil(u64::from(self.in_rate)) + 1)
-            as usize
+        // Held at the top of `usize`: wrapped on a 32-bit chip it would let a
+        // buffer pass for big enough that is not.
+        let frames =
+            (in_frames as u64 * u64::from(self.out_rate)).div_ceil(u64::from(self.in_rate)) + 1;
+        usize::try_from(frames).unwrap_or(usize::MAX)
     }
 }
 
@@ -151,7 +154,7 @@ impl Element for LinearResampler {
 
     fn max_output_bytes(&self, input: PcmFormat, input_bytes: usize) -> usize {
         let fb = input.frame_bytes().max(1);
-        self.max_output_frames(input_bytes / fb) * fb
+        self.max_output_frames(input_bytes / fb).saturating_mul(fb)
     }
 
     fn process(&mut self, input: PcmBlock<'_>, out: &mut [u8]) -> Result<usize> {
@@ -164,13 +167,14 @@ impl Element for LinearResampler {
             out[..input.data.len()].copy_from_slice(input.data);
             return Ok(input.data.len());
         }
-        require_room(out, self.max_output_frames(in_frames) * fb)?;
+        let cap = self.max_output_frames(in_frames).saturating_mul(fb);
+        require_room(out, cap)?;
 
         let frame = |i: usize, c: usize| -> i16 { get_i16(&input.data[i * fb + c * 2..]) };
         if !self.primed {
             // The stream starts at the first frame: emit it at phase zero.
-            for c in 0..ch {
-                self.last[c] = frame(0, c);
+            for (c, l) in self.last[..ch].iter_mut().enumerate() {
+                *l = frame(0, c);
             }
             self.primed = true;
             self.num = self.out_r; // shifted position 1 = frame(0)
@@ -181,7 +185,6 @@ impl Element for LinearResampler {
         // FAST ARM: mono over aligned samples. The byte loop below is the
         // oracle and takes stereo, misaligned buffers and big-endian targets.
         if ch == 1 {
-            let cap = self.max_output_frames(in_frames) * fb;
             if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..cap])) {
                 let written = resample_mono(
                     src,
@@ -259,8 +262,8 @@ impl Element for LinearResampler {
             }
         }
         // Carry the last frame and rebase the phase onto it.
-        for c in 0..ch {
-            self.last[c] = frame(in_frames - 1, c);
+        for (c, l) in self.last[..ch].iter_mut().enumerate() {
+            *l = frame(in_frames - 1, c);
         }
         self.num -= end;
         Ok(written * fb)
@@ -331,6 +334,26 @@ mod tests {
         }
         assert_eq!(total, 160); // 480 stereo frames in → 160 out, exactly
         assert_eq!(rs.output_format(f).unwrap().sample_rate_hz, 16_000);
+    }
+
+    /// One frame at 1 Hz is 2^32 frames out: on a 32-bit chip that count
+    /// wrapped to 0, an empty buffer passed for big enough, and the next block
+    /// ran off the end of it.
+    #[test]
+    fn a_ratio_past_the_address_space_is_refused() {
+        for ch in [1u8, 2] {
+            for out_rate in [u32::MAX, u32::MAX - 1, 1 << 31, 3_000_000_019] {
+                let f = PcmFormat::new(1, ch, rusty_esp_core::pcm::SampleFormat::I16).unwrap();
+                let mut rs = LinearResampler::new(1, out_rate).unwrap();
+                let data = vec![0u8; f.frame_bytes()];
+                assert!(rs.max_output_bytes(f, data.len()) > 1 << 31);
+                for _ in 0..3 {
+                    let block = PcmBlock::new(f, Micros::ZERO, &data).unwrap();
+                    let r = rs.process(block, &mut [0u8; 64]);
+                    assert!(matches!(r, Err(Error::BufferTooSmall { .. })), "{r:?}");
+                }
+            }
+        }
     }
 
     #[test]

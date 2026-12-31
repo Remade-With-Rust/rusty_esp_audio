@@ -8,7 +8,7 @@ use std::path::Path;
 use rusty_esp_audio_core::AudioSink;
 use rusty_esp_audio_core::codec::wav::{MAX_HEADER_LEN, WavCodec, WavHeader};
 use rusty_esp_audio_core::esp_core::error::{Error, Result};
-use rusty_esp_audio_core::esp_core::pcm::{PcmBlock, PcmFormat};
+use rusty_esp_audio_core::esp_core::pcm::{PcmBlock, PcmFormat, SampleFormat};
 
 /// Writes PCM blocks to a WAV file. Call [`finish`](Self::finish) (or drop)
 /// to patch the length fields; until then the header says "unknown length".
@@ -55,12 +55,23 @@ impl WavWriter {
         let (riff_off, data_off) = self.header.size_field_offsets();
         file.seek(SeekFrom::Start(riff_off as u64))
             .map_err(|_| Error::Hardware)?;
-        file.write_all(&(header_len - 8 + data).to_le_bytes())
+        file.write_all(&(header_len - 8).saturating_add(data).to_le_bytes())
             .map_err(|_| Error::Hardware)?;
         file.seek(SeekFrom::Start(data_off as u64))
             .map_err(|_| Error::Hardware)?;
         file.write_all(&data.to_le_bytes())
             .map_err(|_| Error::Hardware)?;
+        // A float header has a `fact` chunk just before `data`: 4 bytes of
+        // frame count, then the `data` id. It still says the count for an
+        // unknown length.
+        let format = AudioSink::format(self);
+        if format.sample == SampleFormat::F32 {
+            let frames = data / format.frame_bytes() as u32;
+            file.seek(SeekFrom::Start(data_off as u64 - 8))
+                .map_err(|_| Error::Hardware)?;
+            file.write_all(&frames.to_le_bytes())
+                .map_err(|_| Error::Hardware)?;
+        }
         file.flush().map_err(|_| Error::Hardware)?;
         Ok(u64::from(header_len) + self.data_len)
     }
@@ -114,6 +125,35 @@ pub fn read_all(path: impl AsRef<Path>) -> Result<(WavHeader, Vec<u8>)> {
 mod tests {
     use super::*;
     use rusty_esp_audio_core::esp_core::time::Micros;
+
+    /// More than 4 GiB recorded: `finish` runs from `Drop` too, so an
+    /// overflow there is an abort, and a wrapped RIFF size is a file of 34
+    /// bytes to a reader.
+    #[test]
+    fn a_payload_over_four_gib_saturates_both_sizes() {
+        let path = std::env::temp_dir().join(format!("janus-wav-big-{}.wav", std::process::id()));
+        let mut w = WavWriter::create(&path, PcmFormat::PCM16_16K_MONO).unwrap();
+        w.data_len = 5 << 30;
+        assert_eq!(w.finish().unwrap(), 44 + (5 << 30));
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(&b[4..8], &u32::MAX.to_le_bytes());
+        assert_eq!(&b[40..44], &(u32::MAX - 1).to_le_bytes());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_float_file_closes_with_its_frame_count() {
+        let path = std::env::temp_dir().join(format!("janus-wav-f32-{}.wav", std::process::id()));
+        let f = PcmFormat::new(48_000, 2, SampleFormat::F32).unwrap();
+        let mut w = WavWriter::create(&path, f).unwrap();
+        w.write_bytes(&[0; 800]).unwrap();
+        w.finish().unwrap();
+        let (h, d) = read_all(&path).unwrap();
+        assert_eq!(h, WavHeader::pcm(f, 800));
+        assert_eq!(h.total_frames, 100);
+        assert_eq!(d.len(), 800);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn writes_patches_and_reads_back() {

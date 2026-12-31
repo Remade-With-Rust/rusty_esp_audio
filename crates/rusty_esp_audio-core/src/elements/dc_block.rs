@@ -55,6 +55,28 @@ impl DcBlock {
     }
 }
 
+/// One sample of the recurrence; `s` is `(x[n-1], y[n-1])`.
+#[inline(always)]
+fn one(r: f32, s: &mut (f32, f32), x: i16) -> i16 {
+    let x = f32::from(x);
+    let y = x - s.0 + r * s.1;
+    *s = (x, y);
+    round_sat16(y)
+}
+
+/// Two samples of one channel. The first one's `x` and `y` ARE the second
+/// one's state, so they are read where they are; one sample a trip copies
+/// both into the state's registers for the next trip to find.
+#[inline(always)]
+fn pair(r: f32, s: &mut (f32, f32), a: i16, b: i16) -> (i16, i16) {
+    let a = f32::from(a);
+    let ya = a - s.0 + r * s.1;
+    let b = f32::from(b);
+    let yb = b - a + r * ya;
+    *s = (b, yb);
+    (round_sat16(ya), round_sat16(yb))
+}
+
 impl Default for DcBlock {
     fn default() -> Self {
         Self::new()
@@ -83,37 +105,35 @@ impl Element for DcBlock {
         let n = input.data.len();
         if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..n])) {
             if ch == 1 {
-                let (mut x1, mut y1) = (self.x1[0], self.y1[0]);
-                for (i, o) in src.iter().zip(dst.iter_mut()) {
-                    let x = f32::from(*i);
-                    let y = x - x1 + r * y1;
-                    x1 = x;
-                    y1 = y;
-                    *o = round_sat16(y);
+                let mut s = (self.x1[0], self.y1[0]);
+                let whole = src.len() / 2 * 2;
+                let (src, src_rest) = src.split_at(whole);
+                let (dst, dst_rest) = dst.split_at_mut(whole);
+                for (i, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
+                    (o[0], o[1]) = pair(r, &mut s, i[0], i[1]);
                 }
-                self.x1[0] = x1;
-                self.y1[0] = y1;
+                if let ([x], [o]) = (src_rest, dst_rest) {
+                    *o = one(r, &mut s, *x);
+                }
+                (self.x1[0], self.y1[0]) = s;
                 return Ok(n);
             }
             if ch == 2 {
-                let (mut xl, mut yl) = (self.x1[0], self.y1[0]);
-                let (mut xr, mut yr) = (self.x1[1], self.y1[1]);
-                for (i, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
-                    let l = f32::from(i[0]);
-                    let ly = l - xl + r * yl;
-                    xl = l;
-                    yl = ly;
-                    o[0] = round_sat16(ly);
-                    let rv = f32::from(i[1]);
-                    let ry = rv - xr + r * yr;
-                    xr = rv;
-                    yr = ry;
-                    o[1] = round_sat16(ry);
+                let mut left = (self.x1[0], self.y1[0]);
+                let mut right = (self.x1[1], self.y1[1]);
+                let whole = src.len() / 4 * 4;
+                let (src, src_rest) = src.split_at(whole);
+                let (dst, dst_rest) = dst.split_at_mut(whole);
+                for (i, o) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    (o[0], o[2]) = pair(r, &mut left, i[0], i[2]);
+                    (o[1], o[3]) = pair(r, &mut right, i[1], i[3]);
                 }
-                self.x1[0] = xl;
-                self.y1[0] = yl;
-                self.x1[1] = xr;
-                self.y1[1] = yr;
+                if let ([a, b], [oa, ob]) = (src_rest, dst_rest) {
+                    *oa = one(r, &mut left, *a);
+                    *ob = one(r, &mut right, *b);
+                }
+                (self.x1[0], self.y1[0]) = left;
+                (self.x1[1], self.y1[1]) = right;
                 return Ok(n);
             }
         }
@@ -220,6 +240,61 @@ mod tests {
             last = get_i16(&out[318..]);
         }
         assert!(last.abs() < 400, "residual {last}");
+    }
+
+    /// The one-sample recurrence as the oracle, over full-scale steps, a held
+    /// level and noise, in both arms.
+    #[test]
+    fn both_arms_match_the_plain_recurrence() {
+        for ch in [1usize, 2] {
+            let f = PcmFormat::new(16_000, ch as u8, PcmFormat::PCM16_16K_MONO.sample).unwrap();
+            let r = DcBlock::pole(20.0, 16_000);
+            let mut lcg = 7u32;
+            let mut bytes = vec![0u8; 4_801 * ch * 2 + 1];
+            for (i, b) in bytes[1..].chunks_exact_mut(2).enumerate() {
+                lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                put_i16(
+                    b,
+                    match (i / 600) % 4 {
+                        0 => (lcg >> 16) as i16,
+                        1 if i % 2 == 0 => i16::MAX,
+                        1 => i16::MIN,
+                        2 => 8_000,
+                        _ => ((lcg >> 16) as i16) >> 9,
+                    },
+                );
+            }
+            let (mut x1, mut y1) = ([0.0f32; 2], [0.0f32; 2]);
+            let want: Vec<u8> = bytes[1..]
+                .chunks_exact(2)
+                .enumerate()
+                .flat_map(|(i, b)| {
+                    let c = i % ch;
+                    let x = f32::from(get_i16(b));
+                    let y = x - x1[c] + r * y1[c];
+                    (x1[c], y1[c]) = (x, y);
+                    round_sat16(y).to_le_bytes()
+                })
+                .collect();
+            let aligned = bytes[1..].to_vec();
+            let mut out = vec![0u8; want.len() + 1];
+            for (src, at) in [(&aligned[..], 0), (&bytes[1..], 1)] {
+                let mut dc = DcBlock::new();
+                for (s, o) in src
+                    .chunks(640 * ch + 2 * ch)
+                    .zip(out[at..].chunks_mut(640 * ch + 2 * ch))
+                {
+                    let n = dc
+                        .process(PcmBlock::new(f, Micros::ZERO, s).unwrap(), o)
+                        .unwrap();
+                    assert_eq!(n, s.len());
+                }
+                assert_eq!(&out[at..at + want.len()], &want[..], "ch={ch} at={at}");
+                for c in 0..ch {
+                    assert_eq!(dc.y1[c].to_bits(), y1[c].to_bits());
+                }
+            }
+        }
     }
 
     #[test]

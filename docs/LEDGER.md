@@ -343,3 +343,108 @@ and determinism; this adds that the encoder runs, fits and is correct on the
 chip. Speed at level 0: ~91 ms per 512-sample block (177.8 µs/sample), which
 is below real time and a place a later pass can look; correctness, memory and
 decoder-compatibility are what this row establishes.
+
+## Fewer instructions for the same samples: five veins, four bugs (2026-12-26)
+
+Output is byte-identical throughout. What changed is how many instructions
+the same samples take. Counts are exact: the bench runs on an RV32 emulator
+that counts retired instructions, and on x86-64 under callgrind. **No
+Xtensa core was counted and nothing ran on a board.** RV32IMAFC, which has an
+FPU, stands in for the ESP32-S3. The profile is `opt-level = "s"`, as in the
+audio firmware, unless said otherwise. A checksum of every output is printed
+beside each count and none moved.
+
+Instruments: *stream* is the firmware's own `fn stream` from
+`xiao-s3-sense-idf-pdm-udp`, cut from `main.rs`, over 12 s of conversation,
+with the microphone, the socket and the console replaced by memory. *voice* is
+what it runs per block and nothing else (DC blocker, 80 Hz high-pass, AGC,
+level, peak, voice detector; 16 kHz mono, 20 ms). *hex dump* is that
+firmware's `fn dump_hex`.
+
+| vein | change | instrument | before | after | change |
+|---|---|---|---:|---:|---:|
+| 1 setup repeated per block | biquad: no filter design per block (`e8f0aba`) | voice | 6,354,932 | 5,255,534 | -17.30 % |
+|  | AGC: keep the linear factor (`b90a339`) | voice | 5,255,534 | 5,246,369 | -0.17 % |
+|  | AGC: block length only when needed (`780d4bd`) | voice | 5,246,369 | 5,235,109 | -0.21 % |
+| 2 state moves and rolled loops | DC blocker: two samples a trip (`d1a2bc4`) | voice | 5,235,429 | 5,213,829 | -0.41 % |
+|  | biquad: two samples a trip (`e0582bf`) | voice | 5,213,829 | 5,087,907 | -2.42 % |
+|  | AGC: eight samples written out (`f00ebd6`) | voice | 5,087,907 | 4,895,747 | -3.78 % |
+| 3 hex dump | digits from a table (`36c6821`) | hex dump | 19,584,840 | 2,086,082 | -89.35 % |
+|  | digits straight into a fixed line (`b29c8fb`) | hex dump | 2,086,082 | 1,547,915 | -25.80 % |
+| 4 the level of a block | peak only for the block that is printed (`2eaeb1b`) | stream | 19,513,753 | 16,813,139 | -13.84 % |
+|  | three squares per 64-bit addition (`c90763c`) | stream | 16,813,139 | 15,844,739 | -5.76 % |
+| 5 64-bit library calls | sum to float in two halves (`84b561a`) | stream | 15,844,739 | 15,775,119 | -0.44 % |
+|  | block length in 32 bits (`3d01d49`) | stream | 15,775,119 | 15,744,687 | -0.19 % |
+
+Both changes in vein 3 are in one function; they remove different things. The
+second change in vein 5 is 0 near silence, where the gain is held.
+
+Whole instruments, `origin/main` against the branch:
+
+| opt | core | stream | voice | stereo EQ | short quiet | AGC, stereo music | hex dump |
+|---|---|---:|---:|---:|---:|---:|---:|
+| s | RV32IMAFC | -36.9 % | -27.3 % | -28.9 % | -61.5 % | -23.6 % | -92.1 % |
+| s | RV32IMAC | -2.7 % | -1.9 % | -2.5 % | -8.5 % | -2.1 % | -92.1 % |
+| s | x86-64 | -11.9 % | -1.3 % | -6.0 % | -2.5 % | -16.1 % | -93.7 % |
+| z | RV32IMAFC | -29.2 % | -21.0 % | -21.7 % | -54.2 % | -19.2 % | -91.7 % |
+| z | RV32IMAC | -2.2 % | -1.3 % | -2.1 % | -7.8 % | -2.4 % | -91.7 % |
+| z | x86-64 | -10.7 % | -0.7 % | -8.1 % | -0.7 % | -23.9 % | -93.2 % |
+| 3 | RV32IMAFC | -35.7 % | -30.3 % | -28.9 % | -64.9 % | -11.6 % | -88.4 % |
+| 3 | RV32IMAC | -2.4 % | -1.9 % | -1.5 % | -8.7 % | -0.9 % | -88.4 % |
+| 3 | x86-64 | -9.6 % | -5.4 % | -4.0 % | -8.3 % | -0.2 % | -91.4 % |
+
+What to know before touching it again:
+
+- The firmware does **not** turn on `pie-s3`, so on the board the level and peak
+  loops run as scalar code, as they do in these counts. With `pie-s3` on, the
+  level runs on the vector unit and vein 4's second change is not compiled for
+  the chip.
+- What got worse: the DC blocker alone and the high-pass alone on x86-64 at s
+  and z (+4.9 to +10.7 %), since two samples a trip cost more there; the voice
+  chain as a whole does not. The sum in threes costs x86-64 +0.2 % of the voice
+  chain at s. On RV32IMAC the DC blocker and the high-pass alone cost up to
+  1.2 % more, and the sum to float costs the voice chain 0.04 %. No audio
+  firmware here is built for either.
+- Parsing a WAV header costs 1 % more for the wrap fix below, and 3 to 4 % on a
+  header with an extra chunk.
+- A size build does not unroll `for k in 0..8`. The firmware builds that way,
+  and the hand-unrolled kernels in `channels.rs` and `gain.rs` still have
+  that form.
+
+Taken back out, because no firmware in this repository runs it. All were
+byte-identical, so they can be picked up again if one does:
+
+- Integer forms for a core with no FPU (`7e24d06`, `6fd15e5`, `3241833`,
+  `c95b011`): voice on RV32IMAC 79,907,762 -> 45,214,077 (-43 %). The boards
+  with a microphone are the S3 and the classic ESP32 and both have an FPU.
+  Taking them out costs the voice chain on RV32IMAFC 0.12 %, a layout effect.
+- The ADPCM block walk and state table (`cffd8c8`, `b9e3cac`): 5,001,896 ->
+  3,310,358 (-34 %). Nothing here calls the codec outside its tests.
+- The resampler's 32-bit position (`ba0b406`, `8705133`, `e55cbb0`): 4,462,786 ->
+  2,202,364 (-51 %). Nothing here calls it, and a mono up-sample got 9 % (s) and
+  42 % (z) worse on x86-64.
+
+Tried and refused:
+
+- `10^(x/20)` in the AGC with the logarithm of 10 worked out ahead: -0.02 to
+  -0.07 % of every whole path.
+- `unsigned_abs().pow(2)` for the square in the level: +1 %; the signed product
+  is a single instruction.
+- The integer AGC on an FPU core: 1,251,052 -> 1,363,492 (+8.99 %) at opt-level 3.
+- The one-product biquad on an FPU core: 1,575,861 -> 2,456,487 at s. The extra
+  state costs more than the multiply it saves.
+- The integer DC blocker on an FPU core: 1,103,531 -> 1,358,041 at s.
+
+Four bugs, each with a test that fails without its fix. The first and the last
+only fail on a 32-bit target (`--target i686-pc-windows-msvc` was used); CI
+runs 64-bit hosts only and would not see them come back.
+
+- `WavHeader::parse` wrapped its position on a 32-bit chip and panicked on a
+  chunk size near 2^32 (`2c7d4c4`).
+- `WavWriter::finish` overflowed on a payload over 4 GiB, also from `Drop`
+  (`05b6bbd`).
+- `WavWriter::finish` left the frame count of a float file at its
+  unknown-length value (`fce783a`).
+- `LinearResampler` cut its output count to 32 bits on a 32-bit chip and could
+  pass a buffer that was too small, then run off its end (`d8c6f44`). It takes a
+  ratio near 2^32 to get there.

@@ -44,6 +44,25 @@ impl Default for AgcConfig {
     }
 }
 
+/// One sample times the block's linear gain.
+#[inline(always)]
+fn scaled(lin: f32, x: i16) -> i16 {
+    round_sat16(f32::from(x) * lin)
+}
+
+/// `block.duration_micros()` in seconds, as an `f32`.
+///
+/// The product fits 32 bits up to 4 294 frames, and then the division is an
+/// instruction and so is the conversion; in 64 bits each is a library call.
+fn seconds(block: &PcmBlock<'_>) -> f32 {
+    let us = match u32::try_from(block.frames()) {
+        // A rate of zero, which `PcmFormat::new` refuses, panics either way.
+        Ok(n) if n <= u32::MAX / 1_000_000 => (n * 1_000_000 / block.format.sample_rate_hz) as f32,
+        _ => block.duration_micros() as f32,
+    };
+    us / 1_000_000.0
+}
+
 /// One gain per block, moved toward the target at the attack or release
 /// rate, applied in `f32` with rounding and saturation.
 ///
@@ -55,6 +74,10 @@ impl Default for AgcConfig {
 pub struct Agc {
     cfg: AgcConfig,
     gain_db: f32,
+    /// The linear factor for `factor_db`, kept because the gain holds still
+    /// for every frozen block and at either end of its range.
+    factor: f32,
+    factor_db: f32,
     /// Blocks processed.
     pub blocks: u64,
     /// Blocks whose level was below the noise floor (gain frozen).
@@ -70,6 +93,8 @@ impl Agc {
         Agc {
             cfg,
             gain_db: 0.0,
+            factor: 1.0,
+            factor_db: 0.0,
             blocks: 0,
             frozen_blocks: 0,
             last_level_dbfs: -120.0,
@@ -88,13 +113,24 @@ impl Agc {
         &self.cfg
     }
 
-    /// Update the gain for a block of `level_dbfs` lasting `block_secs`.
-    fn update(&mut self, level_dbfs: f32, block_secs: f32) {
+    /// `10^(gain_db / 20)`, recomputed only when the gain has moved.
+    fn factor(&mut self) -> f32 {
+        if self.factor_db.to_bits() != self.gain_db.to_bits() {
+            self.factor = libm::powf(10.0, self.gain_db / 20.0);
+            self.factor_db = self.gain_db;
+        }
+        self.factor
+    }
+
+    /// Update the gain for a block of `level_dbfs`. How long the block lasts
+    /// is asked only when the gain may move: a frozen block never needs it.
+    fn update(&mut self, level_dbfs: f32, block_secs: impl FnOnce() -> f32) {
         self.last_level_dbfs = level_dbfs;
         if level_dbfs < self.cfg.noise_floor_dbfs {
             self.frozen_blocks += 1;
             return;
         }
+        let block_secs = block_secs();
         let want = self.cfg.target_dbfs - (level_dbfs + self.gain_db);
         let step = if want < 0.0 {
             -(self.cfg.attack_db_per_s * block_secs).min(-want)
@@ -122,21 +158,27 @@ impl Element for Agc {
         require_room(out, input.data.len())?;
         self.blocks += 1;
         let level = rms_dbfs_i16(input.data);
-        let secs = input.duration_micros() as f32 / 1_000_000.0;
-        self.update(level, secs);
-        let lin = libm::powf(10.0, self.gain_db / 20.0);
+        self.update(level, || seconds(&input));
+        let lin = self.factor();
         // FAST ARM: native halfword loads; the byte path below is the oracle.
         let n = input.data.len();
         if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..n])) {
             let mut ci = src.chunks_exact(8);
             let mut co = dst.chunks_exact_mut(8);
             for (i, o) in ci.by_ref().zip(co.by_ref()) {
-                for k in 0..8 {
-                    o[k] = round_sat16(f32::from(i[k]) * lin);
-                }
+                // Written out: a size build keeps `for k in 0..8` as a loop,
+                // and it costs a counter and an address a sample.
+                o[0] = scaled(lin, i[0]);
+                o[1] = scaled(lin, i[1]);
+                o[2] = scaled(lin, i[2]);
+                o[3] = scaled(lin, i[3]);
+                o[4] = scaled(lin, i[4]);
+                o[5] = scaled(lin, i[5]);
+                o[6] = scaled(lin, i[6]);
+                o[7] = scaled(lin, i[7]);
             }
             for (i, o) in ci.remainder().iter().zip(co.into_remainder().iter_mut()) {
-                *o = round_sat16(f32::from(*i) * lin);
+                *o = scaled(lin, *i);
             }
             return Ok(n);
         }
@@ -172,6 +214,7 @@ impl Element for Agc {
 mod tests {
     use super::*;
     use crate::source::{AudioSource, SineSource};
+    use rusty_esp_core::time::Micros;
 
     /// Run `secs` seconds of a tone at `amplitude` through a voice AGC and
     /// return the output level of the last block.
@@ -206,6 +249,54 @@ mod tests {
         // 30000 peak ≈ -3.7 dBFS RMS: 16 dB above target at 60 dB/s → <0.5 s.
         let (level, _) = settle(30_000, 1);
         assert!((level + 20.0).abs() < 0.6, "{level}");
+    }
+
+    /// The kept factor is always the one the current gain asks for, through
+    /// speech, frozen silence, the +30 dB cap and a reset.
+    #[test]
+    fn kept_factor_matches_the_gain() {
+        let f = PcmFormat::PCM16_16K_MONO;
+        let mut agc = Agc::default();
+        assert_eq!(agc.factor.to_bits(), libm::powf(10.0, 0.0f32).to_bits());
+        let mut out = [0u8; 640];
+        let mut buf = [0u8; 640];
+        for amp in [10i16, 120, 30_000, 10, 328, 5, 120] {
+            let mut src = SineSource::new(f, 440.0, amp).unwrap();
+            for i in 0..300 {
+                let blk = src.read(&mut buf).unwrap();
+                agc.process(blk, &mut out).unwrap();
+                let want = libm::powf(10.0, agc.gain_db / 20.0);
+                assert_eq!(agc.factor.to_bits(), want.to_bits());
+                if amp == 328 && i == 150 {
+                    agc.reset();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn seconds_are_the_blocks_duration() {
+        let data = vec![0u8; 5_000 * 4];
+        for rate in [
+            1u32,
+            7,
+            8_000,
+            11_025,
+            16_000,
+            44_100,
+            48_000,
+            192_000,
+            u32::MAX,
+        ] {
+            for ch in [1u8, 2] {
+                let f = PcmFormat::new(rate, ch, PcmFormat::PCM16_16K_MONO.sample).unwrap();
+                for n in (1..=5_000).filter(|n| n % 7 == 1 || (4_290..4_300).contains(n)) {
+                    let b = PcmBlock::new(f, Micros::ZERO, &data[..n * f.frame_bytes()]).unwrap();
+                    let want = b.duration_micros() as f32 / 1_000_000.0;
+                    assert_eq!(seconds(&b).to_bits(), want.to_bits(), "{n} at {rate}");
+                }
+            }
+        }
     }
 
     #[test]

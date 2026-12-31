@@ -110,6 +110,14 @@ impl AudioSink for UdpPcmSender {
     }
 }
 
+/// The largest datagram [`UdpPcmReceiver::read`] can split over two blocks: any
+/// UDP payload on a host, one unfragmented Ethernet payload on the chip.
+const MAX_DATAGRAM: usize = if cfg!(target_os = "espidf") {
+    1472
+} else {
+    65_507
+};
+
 /// Receives raw PCM datagrams as blocks, stamped with the receiver's own
 /// monotonic clock (the sender's timestamps do not travel in this transport).
 #[derive(Debug)]
@@ -117,6 +125,11 @@ pub struct UdpPcmReceiver {
     socket: UdpSocket,
     format: PcmFormat,
     epoch: Instant,
+    /// Where a datagram that may not fit the block lands whole; made on first
+    /// need. `rest` is the part of it no block has taken, `rest_ts` when it came.
+    spare: Vec<u8>,
+    rest: core::ops::Range<usize>,
+    rest_ts: Micros,
     /// Datagrams received.
     pub datagrams: u64,
     /// Payload bytes received.
@@ -139,6 +152,9 @@ impl UdpPcmReceiver {
             socket,
             format,
             epoch: Instant::now(),
+            spare: Vec::new(),
+            rest: 0..0,
+            rest_ts: Micros::ZERO,
             datagrams: 0,
             bytes: 0,
             misaligned: 0,
@@ -160,8 +176,17 @@ impl UdpPcmReceiver {
 
     /// Receive one datagram into `buf` (which must hold the largest datagram
     /// expected) and return it as a block. Misaligned datagrams are counted
-    /// and skipped; `Err(Timeout)` when nothing arrived.
+    /// and skipped; `Err(Timeout)` when nothing arrived. What an earlier
+    /// [`read`](AudioSource::read) left of a datagram comes first.
     pub fn recv<'b>(&mut self, buf: &'b mut [u8]) -> Result<PcmBlock<'b>> {
+        if !self.rest.is_empty() {
+            let whole = buf.len() - buf.len() % self.format.frame_bytes();
+            let ts = self.rest_ts;
+            let n = self.take_rest(&mut buf[..whole]);
+            if n > 0 {
+                return PcmBlock::new(self.format, ts, &buf[..n]);
+            }
+        }
         loop {
             let (n, peer) = match self.socket.recv_from(buf) {
                 Ok(x) => x,
@@ -186,6 +211,15 @@ impl UdpPcmReceiver {
             return PcmBlock::new(self.format, ts, &buf[..n]);
         }
     }
+
+    /// Move what is left of the last datagram into `out`; the bytes moved.
+    fn take_rest(&mut self, out: &mut [u8]) -> usize {
+        let n = self.rest.len().min(out.len());
+        let from = self.rest.start;
+        out[..n].copy_from_slice(&self.spare[from..from + n]);
+        self.rest.start += n;
+        n
+    }
 }
 
 impl AudioSource for UdpPcmReceiver {
@@ -194,19 +228,27 @@ impl AudioSource for UdpPcmReceiver {
     }
 
     /// Fill `out` exactly, concatenating datagrams; the block is stamped with
-    /// the arrival time of its first datagram.
+    /// the arrival time of its first datagram. A datagram that runs past the
+    /// end of `out` opens the next block with its remainder.
     fn read<'b>(&mut self, out: &'b mut [u8]) -> Result<PcmBlock<'b>> {
         let fb = self.format.frame_bytes();
         if out.is_empty() || out.len() % fb != 0 {
             return Err(Error::InvalidGeometry);
         }
-        let mut filled = 0usize;
-        let mut first_ts = None;
+        let mut first_ts = (!self.rest.is_empty()).then_some(self.rest_ts);
+        let mut filled = self.take_rest(out);
         while filled < out.len() {
-            let room = out.len() - filled;
-            // Receive into the remaining space; a datagram larger than the room
-            // would be truncated by the OS, so refuse that geometry up front.
-            let (n, peer) = match self.socket.recv_from(&mut out[filled..]) {
+            // A datagram larger than the room is cut by the OS, silently on
+            // some and with an error on others: when one might be, it lands in
+            // the spare buffer, a byte longer than the largest one taken.
+            let direct = out.len() - filled > MAX_DATAGRAM;
+            let into = if direct {
+                &mut out[filled..]
+            } else {
+                self.spare.resize(MAX_DATAGRAM + 1, 0);
+                &mut self.spare[..]
+            };
+            let (n, peer) = match self.socket.recv_from(into) {
                 Ok(x) => x,
                 Err(e)
                     if matches!(
@@ -219,16 +261,21 @@ impl AudioSource for UdpPcmReceiver {
                 Err(_) => return Err(Error::Hardware),
             };
             self.last_peer = Some(peer);
-            if n == 0 || n % fb != 0 || n > room {
+            if n == 0 || n % fb != 0 || (!direct && n > MAX_DATAGRAM) {
                 self.misaligned += 1;
                 continue;
             }
-            if first_ts.is_none() {
-                first_ts = Some(Micros(self.epoch.elapsed().as_micros() as u64));
-            }
+            let ts = Micros(self.epoch.elapsed().as_micros() as u64);
+            first_ts.get_or_insert(ts);
             self.datagrams += 1;
             self.bytes += n as u64;
-            filled += n;
+            if direct {
+                filled += n;
+            } else {
+                self.rest = 0..n;
+                self.rest_ts = ts;
+                filled += self.take_rest(&mut out[filled..]);
+            }
         }
         PcmBlock::new(self.format, first_ts.unwrap_or(Micros::ZERO), out)
     }
@@ -261,6 +308,42 @@ mod tests {
         }
         assert_eq!(got, buf);
         assert_eq!(rx.datagrams, 3);
+        rx.set_timeout(Duration::from_millis(50)).unwrap();
+        assert_eq!(rx.recv(&mut d).err(), Some(Error::Timeout));
+    }
+
+    /// Datagrams of 1200 bytes into blocks of 640: every block ends inside
+    /// one, and nothing of it may be lost.
+    #[test]
+    fn a_datagram_past_the_end_of_a_block_opens_the_next() {
+        let f = PcmFormat::PCM16_16K_MONO;
+        let mut rx = UdpPcmReceiver::bind("127.0.0.1:0", f).unwrap();
+        rx.set_timeout(Duration::from_millis(500)).unwrap();
+        let dest = rx.local_addr().unwrap();
+        let mut tx = UdpPcmSender::new("127.0.0.1:0", dest, f).unwrap();
+        let data: Vec<u8> = (0..4800u32).map(|i| (i % 251) as u8).collect();
+        tx.write(PcmBlock::new(f, Micros::ZERO, &data).unwrap())
+            .unwrap();
+        assert_eq!(tx.datagrams, 4);
+        let mut got = Vec::new();
+        let mut last = Micros::ZERO;
+        for _ in 0..7 {
+            let mut out = [0u8; 640];
+            let b = rx.read(&mut out).unwrap();
+            assert!(b.timestamp >= last);
+            last = b.timestamp;
+            got.extend_from_slice(b.data);
+        }
+        // 4480 of 4800 taken by blocks; the remainder through `recv`, in
+        // pieces of whole frames when its buffer is short
+        let mut d = [0u8; 201];
+        while got.len() < data.len() {
+            let b = rx.recv(&mut d).unwrap();
+            assert!(b.data.len() <= 200);
+            got.extend_from_slice(b.data);
+        }
+        assert_eq!(got, data);
+        assert_eq!((rx.datagrams, rx.bytes, rx.misaligned), (4, 4800, 0));
         rx.set_timeout(Duration::from_millis(50)).unwrap();
         assert_eq!(rx.recv(&mut d).err(), Some(Error::Timeout));
     }

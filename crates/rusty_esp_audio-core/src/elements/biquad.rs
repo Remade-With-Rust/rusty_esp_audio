@@ -74,10 +74,9 @@ impl Coefficients {
         a2: 0.0,
     };
 
-    /// Design `kind` for sample rate `rate`. Computed in `f64` and rounded
-    /// to `f32` once, so the design matches a double-precision reference
-    /// as closely as `f32` allows. `f0` must lie in `(0, rate/2)`.
-    pub fn design(kind: BiquadKind, rate: u32) -> Result<Self> {
+    /// The corner, quality factor and sample rate `design` works from, or the
+    /// error it returns for them. This is every way `design` can fail.
+    fn in_band(kind: BiquadKind, rate: u32) -> Result<(f64, f64, f64)> {
         let fs = f64::from(rate);
         let (f0, q) = match kind {
             BiquadKind::LowPass { f0, q }
@@ -88,6 +87,14 @@ impl Coefficients {
         if f0.is_nan() || q.is_nan() || f0 <= 0.0 || f0 >= fs / 2.0 || q <= 0.0 {
             return Err(Error::InvalidFormat);
         }
+        Ok((f0, q, fs))
+    }
+
+    /// Design `kind` for sample rate `rate`. Computed in `f64` and rounded
+    /// to `f32` once, so the design matches a double-precision reference
+    /// as closely as `f32` allows. `f0` must lie in `(0, rate/2)`.
+    pub fn design(kind: BiquadKind, rate: u32) -> Result<Self> {
+        let (f0, q, fs) = Self::in_band(kind, rate)?;
         let w0 = core::f64::consts::TAU * f0 / fs;
         let cos_w0 = libm::cos(w0);
         let alpha = libm::sin(w0) / (2.0 * q);
@@ -135,6 +142,25 @@ impl Coefficients {
             a1: (a1 / a0) as f32,
             a2: (a2 / a0) as f32,
         })
+    }
+}
+
+impl Coefficients {
+    /// Two samples of one channel; `s` is `[x1, x2, y1, y2]`.
+    ///
+    /// The second sample's history is the first one's written out: its `x1`
+    /// is `a`, its `x2` the old `x1`, and likewise for `y`. The arithmetic
+    /// per sample is the same. One sample a trip shifts four values along the
+    /// history every time; here each is read where it already is.
+    #[inline(always)]
+    fn pair(&self, s: &mut [f32; 4], a: i16, b: i16) -> (i16, i16) {
+        let [x1, x2, y1, y2] = *s;
+        let a = f32::from(a);
+        let ya = self.b0 * a + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2;
+        let b = f32::from(b);
+        let yb = self.b0 * b + self.b1 * a + self.b2 * x1 - self.a1 * ya - self.a2 * y1;
+        *s = [b, a, yb, ya];
+        (round_sat16(ya), round_sat16(yb))
     }
 }
 
@@ -189,6 +215,14 @@ impl Biquad {
         y
     }
 
+    fn state(&self, c: usize) -> [f32; 4] {
+        [self.x1[c], self.x2[c], self.y1[c], self.y2[c]]
+    }
+
+    fn set_state(&mut self, c: usize, s: [f32; 4]) {
+        [self.x1[c], self.x2[c], self.y1[c], self.y2[c]] = s;
+    }
+
     fn retune(&mut self, rate: u32) -> Result<()> {
         if self.rate != rate {
             self.coef = Coefficients::design(self.kind, rate)?;
@@ -201,7 +235,13 @@ impl Biquad {
 impl Element for Biquad {
     fn output_format(&self, input: PcmFormat) -> Result<PcmFormat> {
         require_i16(input)?;
-        Coefficients::design(self.kind, input.sample_rate_hz)?;
+        // `Pipeline::process` asks this once per block. The answer needs the
+        // band check, not the design: running `design` here cost an f64 sine,
+        // cosine and five divisions per block, all thrown away. And once the
+        // section is tuned to this rate the check has already passed.
+        if input.sample_rate_hz != self.rate || self.rate == 0 {
+            Coefficients::in_band(self.kind, input.sample_rate_hz)?;
+        }
         Ok(input)
     }
 
@@ -219,52 +259,34 @@ impl Element for Biquad {
         let n = input.data.len();
         if let (Some(src), Some(dst)) = (as_i16(input.data), as_i16_mut(&mut out[..n])) {
             if ch == 1 {
-                let (mut x1, mut x2) = (self.x1[0], self.x2[0]);
-                let (mut y1, mut y2) = (self.y1[0], self.y2[0]);
-                for (i, o) in src.iter().zip(dst.iter_mut()) {
-                    let x = f32::from(*i);
-                    let y = k.b0 * x + k.b1 * x1 + k.b2 * x2 - k.a1 * y1 - k.a2 * y2;
-                    x2 = x1;
-                    x1 = x;
-                    y2 = y1;
-                    y1 = y;
-                    *o = round_sat16(y);
+                let mut s = self.state(0);
+                let whole = src.len() / 2 * 2;
+                let (src, src_rest) = src.split_at(whole);
+                let (dst, dst_rest) = dst.split_at_mut(whole);
+                for (i, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
+                    (o[0], o[1]) = k.pair(&mut s, i[0], i[1]);
                 }
-                self.x1[0] = x1;
-                self.x2[0] = x2;
-                self.y1[0] = y1;
-                self.y2[0] = y2;
+                self.set_state(0, s);
+                if let ([x], [o]) = (src_rest, dst_rest) {
+                    *o = round_sat16(self.tick(0, f32::from(*x)));
+                }
                 return Ok(n);
             }
             if ch == 2 {
-                let (mut lx1, mut lx2) = (self.x1[0], self.x2[0]);
-                let (mut ly1, mut ly2) = (self.y1[0], self.y2[0]);
-                let (mut rx1, mut rx2) = (self.x1[1], self.x2[1]);
-                let (mut ry1, mut ry2) = (self.y1[1], self.y2[1]);
-                for (i, o) in src.chunks_exact(2).zip(dst.chunks_exact_mut(2)) {
-                    let x = f32::from(i[0]);
-                    let y = k.b0 * x + k.b1 * lx1 + k.b2 * lx2 - k.a1 * ly1 - k.a2 * ly2;
-                    lx2 = lx1;
-                    lx1 = x;
-                    ly2 = ly1;
-                    ly1 = y;
-                    o[0] = round_sat16(y);
-                    let x = f32::from(i[1]);
-                    let y = k.b0 * x + k.b1 * rx1 + k.b2 * rx2 - k.a1 * ry1 - k.a2 * ry2;
-                    rx2 = rx1;
-                    rx1 = x;
-                    ry2 = ry1;
-                    ry1 = y;
-                    o[1] = round_sat16(y);
+                let (mut left, mut right) = (self.state(0), self.state(1));
+                let whole = src.len() / 4 * 4;
+                let (src, src_rest) = src.split_at(whole);
+                let (dst, dst_rest) = dst.split_at_mut(whole);
+                for (i, o) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                    (o[0], o[2]) = k.pair(&mut left, i[0], i[2]);
+                    (o[1], o[3]) = k.pair(&mut right, i[1], i[3]);
                 }
-                self.x1[0] = lx1;
-                self.x2[0] = lx2;
-                self.y1[0] = ly1;
-                self.y2[0] = ly2;
-                self.x1[1] = rx1;
-                self.x2[1] = rx2;
-                self.y1[1] = ry1;
-                self.y2[1] = ry2;
+                self.set_state(0, left);
+                self.set_state(1, right);
+                if let ([a, b], [oa, ob]) = (src_rest, dst_rest) {
+                    *oa = round_sat16(self.tick(0, f32::from(*a)));
+                    *ob = round_sat16(self.tick(1, f32::from(*b)));
+                }
                 return Ok(n);
             }
         }
@@ -417,6 +439,110 @@ mod tests {
         let notch = BiquadKind::Notch { f0: 1000.0, q: 2.0 };
         assert!(steady_level(notch, 1000.0) < -40.0);
         assert!(steady_level(notch, 250.0).abs() < 0.2);
+    }
+
+    /// `output_format` no longer runs `design`; it must still say what
+    /// `design` says, before the first block, after a tuned one and after a
+    /// block at a rate the section cannot take.
+    #[test]
+    fn output_format_agrees_with_design() {
+        let odd = [f32::NAN, f32::INFINITY, -1.0, -0.0, 0.0, 1e-40];
+        let f0s = [20.0, 80.0, 3_999.9, 4_000.0, 8_000.0, 23_999.0, 24_000.0];
+        let rates = [0u32, 1, 8_000, 16_000, 48_000, u32::MAX];
+        for f0 in f0s.into_iter().chain(odd) {
+            for q in [0.5f32, 0.7, 8.0].into_iter().chain(odd) {
+                for kind in [
+                    BiquadKind::LowPass { f0, q },
+                    BiquadKind::HighPass { f0, q },
+                    BiquadKind::Notch { f0, q },
+                    BiquadKind::Peak {
+                        f0,
+                        q,
+                        gain_db: 3.0,
+                    },
+                ] {
+                    let mut bq = Biquad::new(kind);
+                    for tuned in rates {
+                        for rate in rates {
+                            let mut f = PcmFormat::PCM16_16K_MONO;
+                            f.sample_rate_hz = rate;
+                            assert_eq!(
+                                bq.output_format(f).err(),
+                                Coefficients::design(kind, rate).err(),
+                                "{kind:?} at {rate}, tuned to {}",
+                                bq.rate
+                            );
+                        }
+                        let _ = bq.retune(tuned);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `tick` as the oracle, over every kind, corners from far below the band
+    /// to its top, odd block sizes and a change of rate halfway.
+    #[test]
+    fn two_samples_a_trip_match_the_plain_recurrence() {
+        let mut lcg = 99u32;
+        let mut noise = |i: usize| {
+            lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            match (i / 500) % 5 {
+                0 => (lcg >> 16) as i16,
+                1 => 0,
+                2 if i % 3 == 0 => i16::MIN,
+                2 => i16::MAX,
+                3 => ((lcg >> 16) as i16) >> 12,
+                _ => -1,
+            }
+        };
+        let pcm: Vec<i16> = (0..5_000).map(&mut noise).collect();
+        for f0 in [1e-20f32, 1e-3, 1.0, 80.0, 1_000.0, 3_999.0] {
+            for q in [1e-6f32, core::f32::consts::FRAC_1_SQRT_2, 30.0] {
+                for kind in [
+                    BiquadKind::LowPass { f0, q },
+                    BiquadKind::HighPass { f0, q },
+                    BiquadKind::Notch { f0, q },
+                    BiquadKind::Peak {
+                        f0,
+                        q,
+                        gain_db: 6.0,
+                    },
+                ] {
+                    for ch in [1usize, 2] {
+                        let mut bq = Biquad::new(kind);
+                        let mut plain = Biquad::new(kind);
+                        for (b, part) in pcm.chunks(ch * 77).enumerate() {
+                            let rate = if b < 20 { 16_000 } else { 8_000 };
+                            let f =
+                                PcmFormat::new(rate, ch as u8, PcmFormat::PCM16_16K_MONO.sample)
+                                    .unwrap();
+                            let part = if b % 5 == 0 { &part[..ch] } else { part };
+                            let bytes: Vec<u8> =
+                                part.iter().flat_map(|s| s.to_le_bytes()).collect();
+                            let mut out = vec![0u8; bytes.len()];
+                            bq.process(
+                                PcmBlock::new(f, rusty_esp_core::time::Micros::ZERO, &bytes)
+                                    .unwrap(),
+                                &mut out,
+                            )
+                            .unwrap();
+                            plain.retune(rate).unwrap();
+                            for (i, s) in part.iter().enumerate() {
+                                let y = plain.tick(i % ch, f32::from(*s));
+                                assert_eq!(get_i16(&out[i * 2..]), round_sat16(y), "{kind:?}");
+                            }
+                            for c in 0..ch {
+                                let bits = |b: &Biquad| {
+                                    [b.x1[c], b.x2[c], b.y1[c], b.y2[c]].map(f32::to_bits)
+                                };
+                                assert_eq!(bits(&bq), bits(&plain), "{kind:?} ch {ch} block {b}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

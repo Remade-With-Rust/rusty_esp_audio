@@ -100,3 +100,19 @@ jobs:
       - run: cargo check -p rusty_esp_audio-core --no-default-features --target ${{ matrix.target }}
       - run: cargo check -p rusty_esp_audio-core --no-default-features --features alloc --target ${{ matrix.target }}
       - run: cargo check -p rusty_esp_audio-core --no-default-features --features alloc,flac --target ${{ matrix.target }}
+
+  # The ESP32-S3's vector unit (`pie-s3`): the kernels exist only on Xtensa,
+  # so no other job sees a call to one that is not there.
+  pie-s3:
+    name: vector kernels (ESP32-S3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: esp-rs/xtensa-toolchain@v1.5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          default: true
+          buildtargets: esp32s3
+          ldproxy: false
+      - run: cargo +esp check -p rusty_esp_audio-core --no-default-features --features alloc,pie-s3 --target xtensa-esp32s3-none-elf -Z build-std=core,alloc
